@@ -1,0 +1,215 @@
+package app.absentmotion.mep
+
+import app.absentmotion.model.Layer
+import app.absentmotion.model.MediaDeclaration
+import app.absentmotion.model.Scene
+import app.absentmotion.model.XmlNode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class MepRepoTest {
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private fun emptyScene(width: Int = 1920, height: Int = 1080, fps: Int = 60, totalTime: Int = 24_000, title: String = "AMV Collab"): Scene =
+        Scene(
+            XmlNode(
+                "scene",
+                linkedMapOf(
+                    "title" to title,
+                    "width" to "$width",
+                    "height" to "$height",
+                    "exportWidth" to "$width",
+                    "exportHeight" to "$height",
+                    "fps" to "$fps",
+                    "bgcolor" to "#ff000000",
+                    "totalTime" to "$totalTime",
+                ),
+            ),
+        )
+
+    private fun shapeLayer(id: Long, label: String, startMs: Int, endMs: Int, mediaUri: String? = null): Layer {
+        val attrs = linkedMapOf(
+            "id" to "$id",
+            "label" to label,
+            "startTime" to "$startMs",
+            "endTime" to "$endMs",
+            "fillType" to if (mediaUri != null) "media" else "color",
+            "s" to ".rect",
+        )
+        if (mediaUri != null) attrs["fillImage"] = mediaUri
+        return Layer(XmlNode("shape", attrs))
+    }
+
+    @Test
+    fun createFromProjectSplitsBookmarksAndLocksSpec() {
+        val repo = MepRepo(temp.newFolder("mep"))
+        val scene = emptyScene(totalTime = 20_000).withBookmarks(listOf(6_000, 13_000))
+        val project = repo.createFromProject("p100", scene, hostName = "Hada")
+
+        assertTrue(project.roomCode.startsWith("AM-MEP-"))
+        assertTrue(project.spec.locked)
+        assertEquals(1920, project.spec.width)
+        assertEquals(1080, project.spec.height)
+        assertEquals(60, project.spec.fps)
+        assertEquals(3, project.parts.size)
+        assertEquals(0 to 6_000, project.parts[0].startMs to project.parts[0].endMs)
+        assertEquals(6_000 to 13_000, project.parts[1].startMs to project.parts[1].endMs)
+        assertEquals(13_000 to 20_000, project.parts[2].startMs to project.parts[2].endMs)
+        assertEquals(1, MepPresenceHub.onlinePeers(project.repoId).size)
+        assertEquals("Hada", MepPresenceHub.onlinePeers(project.repoId).first().displayName)
+    }
+
+    @Test
+    fun commitDeduplicatesMediaAndEnforcesSpecLock() {
+        val repo = MepRepo(temp.newFolder("mep2"))
+        val project = repo.createFromProject("p200", emptyScene())
+        val clip = File(temp.root, "anime_clip.mp4").apply { writeBytes("fake-video-payload-123456".toByteArray()) }
+        val clipUri = clip.toURI().toString()
+
+        val part1Scene = emptyScene(totalTime = 6_000)
+            .withMedia(MediaDeclaration(XmlNode("media", mapOf("uri" to clipUri))))
+            .add(shapeLayer(10L, "Clip A", 0, 6_000, clipUri))
+        val part2Scene = emptyScene(totalTime = 6_000)
+            .withMedia(MediaDeclaration(XmlNode("media", mapOf("uri" to clipUri))))
+            .add(shapeLayer(10L, "Clip B", 0, 6_000, clipUri))
+
+        val c1 = repo.commitPart(project.repoId, "part-01", part1Scene, "ed1", "Alice", "v1 clip")
+        val c2 = repo.commitPart(project.repoId, "part-02", part2Scene, "ed2", "Bob", "v1 clip")
+
+        assertEquals(1, c1.blobs.size)
+        assertEquals(1, c2.blobs.size)
+        assertEquals(c1.blobs[0].hash, c2.blobs[0].hash)
+        assertTrue(repo.blobStore(project.repoId).verify(c1.blobs[0].hash))
+
+        val badSpecScene = emptyScene(width = 1080, height = 1080, fps = 30, totalTime = 6_000)
+        try {
+            repo.commitPart(project.repoId, "part-03", badSpecScene, "ed3", "Charlie", "wrong spec")
+            fail("Expected MepSpecMismatchException")
+        } catch (expected: MepSpecMismatchException) {
+            assertEquals(1920, expected.expected.width)
+            assertEquals(30, expected.actualFps)
+        }
+    }
+
+    @Test
+    fun zeroConflictAutoMergePreservesHostLayersAndMergesParts() {
+        val repo = MepRepo(temp.newFolder("mep3"))
+        val audioLayer = Layer(XmlNode("audio", linkedMapOf("id" to "1", "label" to "Master Song", "startTime" to "0", "endTime" to "16000")))
+        val watermark = shapeLayer(2L, "Host Watermark", 0, 16_000)
+        val master = emptyScene(totalTime = 16_000).add(audioLayer).add(watermark)
+        val project = repo.createFromProject("p300", master, partRanges = listOf(0 to 8_000, 8_000 to 16_000))
+
+        val img = File(temp.root, "frame.png").apply { writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)) }
+        val p1 = emptyScene(totalTime = 8_000)
+            .withMedia(MediaDeclaration(XmlNode("media", mapOf("uri" to img.toURI().toString()))))
+            .add(shapeLayer(100L, "Part1 Clip", 0, 8_000, img.toURI().toString()))
+        val p2 = emptyScene(totalTime = 8_000)
+            .add(shapeLayer(100L, "Part2 Shape", 0, 8_000))
+
+        repo.commitPart(project.repoId, "part-01", p1, "ed1", "Alice", "p1 done")
+        repo.commitPart(project.repoId, "part-02", p2, "ed2", "Bob", "p2 done")
+
+        val mediaOut = temp.newFolder("master-media")
+        val report = repo.autoMergeIntoMaster(project.repoId, master, mediaOut)
+
+        assertEquals(2, report.mergedParts)
+        assertEquals(0, report.skippedParts)
+        assertEquals(1, report.copiedBlobs)
+        val mergedLayers = report.updatedScene.layers
+        assertTrue(mergedLayers.any { it.label == "Master Song" })
+        assertTrue(mergedLayers.any { it.label == "Host Watermark" })
+        val embed1 = mergedLayers.firstOrNull { it.node[MEP_PART_ATTR] == "part-01" }
+        val embed2 = mergedLayers.firstOrNull { it.node[MEP_PART_ATTR] == "part-02" }
+        assertNotNull(embed1)
+        assertNotNull(embed2)
+        assertEquals(0, embed1!!.startTime)
+        assertEquals(8_000, embed1.endTime)
+        assertEquals(8_000, embed2!!.startTime)
+        assertEquals(16_000, embed2.endTime)
+        assertEquals(1, embed1.nested!!.layers.size)
+        assertEquals(1, embed2.nested!!.layers.size)
+        val mergedUri = embed1.nested!!.layers.first().node["fillImage"]!!
+        assertTrue(mergedUri.startsWith("file:"))
+        assertFalse(mergedUri.startsWith(MEP_BLOB_SCHEME))
+    }
+
+    @Test
+    fun rollbackRestoresEarlierRevision() {
+        var clock = 1000L
+        val repo = MepRepo(temp.newFolder("mep4"), now = { clock += 1000L; clock })
+        val master = emptyScene(totalTime = 16_000)
+        val project = repo.createFromProject("p400", master, partRanges = listOf(0 to 8_000, 8_000 to 16_000))
+
+        val v1Scene = emptyScene(totalTime = 8_000).add(shapeLayer(10L, "Base", 0, 8_000))
+        val v2Scene = v1Scene.add(shapeLayer(11L, "Overlay 1", 0, 4_000)).add(shapeLayer(12L, "Overlay 2", 4_000, 8_000))
+
+        val c1 = repo.commitPart(project.repoId, "part-01", v1Scene, "ed1", "Alice", "v1 base")
+        val c2 = repo.commitPart(project.repoId, "part-01", v2Scene, "ed1", "Alice", "v2 overlays")
+
+        val diff = repo.diffCommit(project.repoId, c2)
+        assertEquals(2, diff.addedLayers)
+        assertEquals(0, diff.removedLayers)
+        assertEquals(3, diff.totalLayers)
+
+        repo.rollbackPart(project.repoId, "part-01", c1.hash)
+        val merged = repo.autoMergeIntoMaster(project.repoId, master, temp.newFolder("m4-media"))
+        val embed = merged.updatedScene.layers.first { it.node[MEP_PART_ATTR] == "part-01" }
+        assertEquals(1, embed.nested!!.layers.size)
+    }
+
+    @Test
+    fun exportAndImportAbsPartRoundTrip() {
+        val senderRepo = MepRepo(temp.newFolder("mep-sender"))
+        val hostRepo = MepRepo(temp.newFolder("mep-host"))
+
+        val senderProject = senderRepo.createFromProject("p500", emptyScene(totalTime = 16_000), partRanges = listOf(0 to 8_000, 8_000 to 16_000))
+        val hostProject = hostRepo.createFromProject("p501", emptyScene(totalTime = 16_000), partRanges = listOf(0 to 8_000, 8_000 to 16_000))
+
+        val clip = File(temp.root, "part1_src.mp4").apply { writeBytes("binary-clip-content-xyz".toByteArray()) }
+        val partScene = emptyScene(totalTime = 8_000)
+            .withMedia(MediaDeclaration(XmlNode("media", mapOf("uri" to clip.toURI().toString()))))
+            .add(shapeLayer(50L, "Synced Clip", 0, 8_000, clip.toURI().toString()))
+        val commit = senderRepo.commitPart(senderProject.repoId, "part-01", partScene, "ed-alice", "Alice", "final export")
+
+        val pkg = File(temp.root, "part01.abspart")
+        senderRepo.exportPartPackage(senderProject.repoId, "part-01", commit.hash, pkg)
+        assertTrue(pkg.isFile && pkg.length() > 0)
+
+        val (updatedHost, importedCommit) = hostRepo.importPartPackage(hostProject.repoId, pkg, targetPartId = "part-01")
+        assertEquals(MepPartStatus.Submitted, updatedHost.part("part-01")!!.status)
+        assertEquals("Alice", importedCommit.authorName)
+        assertEquals(1, importedCommit.blobs.size)
+        assertTrue(hostRepo.blobStore(hostProject.repoId).verify(importedCommit.blobs.first().hash))
+
+        val merged = hostRepo.autoMergeIntoMaster(hostProject.repoId, emptyScene(totalTime = 16_000), temp.newFolder("host-media"))
+        assertEquals(1, merged.mergedParts)
+        assertEquals(1, merged.copiedBlobs)
+    }
+
+    @Test
+    fun presenceHubTracksOnlineEditorsAndNotifications() {
+        val repoId = "mep-presence-test"
+        MepPresenceHub.clear(repoId)
+        MepPresenceHub.updatePeer(repoId, MepPeerPresence("host", "Hada", isHost = true, activity = MepPeerActivity.Online), notifyOnline = false)
+        MepPresenceHub.updatePeer(repoId, MepPeerPresence("ed2", "Rina", isHost = false, activity = MepPeerActivity.Editing, activePartId = "part-02"), notifyOnline = true)
+
+        assertEquals(2, MepPresenceHub.onlinePeers(repoId).size)
+        assertEquals(1, MepPresenceHub.unreadCount(repoId))
+        assertTrue(MepPresenceHub.notificationsFlow(repoId).value.first().title.contains("Rina"))
+
+        MepPresenceHub.markPeerOffline(repoId, "ed2")
+        assertEquals(1, MepPresenceHub.onlinePeers(repoId).size)
+
+        MepPresenceHub.markAllRead(repoId)
+        assertEquals(0, MepPresenceHub.unreadCount(repoId))
+        MepPresenceHub.clear(repoId)
+    }
+}

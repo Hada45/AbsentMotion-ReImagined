@@ -98,6 +98,19 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
     val focus = LocalFocusManager.current
     var settingsOpen by remember { mutableStateOf(false) }
     var mediaSlotsOpen by remember { mutableStateOf(false) }
+    var mepHubOpen by remember { mutableStateOf(false) }
+    val mepRepo = remember(state.store) { app.absentmotion.mep.MepRepo(state.store) }
+    val mepProject = remember(state.projectId, mepHubOpen) { mepRepo.findByMasterProject(state.projectId) }
+    val mepPeers by remember(mepProject?.repoId) {
+        val id = mepProject?.repoId
+        if (id != null) app.absentmotion.mep.MepPresenceHub.peersFlow(id)
+        else kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+    }.collectAsState()
+    val mepNotifs by remember(mepProject?.repoId) {
+        val id = mepProject?.repoId
+        if (id != null) app.absentmotion.mep.MepPresenceHub.notificationsFlow(id)
+        else kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+    }.collectAsState()
     var layerMenuOpen by remember { mutableStateOf(false) }
     var parentMenuOpen by remember { mutableStateOf(false) }
     var effectsMenuOpen by remember { mutableStateOf(false) }
@@ -182,6 +195,28 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
         }
         if (layer == null) {
             ToolBadges()
+            if (mepProject != null) {
+                val online = mepPeers.count { it.activity != app.absentmotion.mep.MepPeerActivity.Offline }.coerceAtLeast(1)
+                val unread = mepNotifs.count { it.unread }
+                Row(
+                    Modifier
+                        .padding(end = 4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Am.Field)
+                        .clickable { act { mepHubOpen = true } }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .enterFade(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(7.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0xFF22C55E)))
+                    Spacer(Modifier.width(5.dp))
+                    Text("MEP $online", color = Am.OnDark, fontSize = 11.sp, maxLines = 1)
+                    if (unread > 0) {
+                        Spacer(Modifier.width(4.dp))
+                        Box(Modifier.size(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Am.Accent))
+                    }
+                }
+            }
             TopButton(ChromeIcons.Gear, stringResource(R.string.topbar_project_settings), color, cell.enterFade().tutorialTarget("gear")) { act { settingsOpen = true } }
             val exportLabel = stringResource(R.string.topbar_export_share)
             val export = {
@@ -220,10 +255,13 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
             TopButton(ChromeIcons.More, stringResource(R.string.topbar_layer_menu), color, cell.enterFade()) { act { layerMenuOpen = true } }
         }
         Presence(layer != null && !inPanel && layerMenuOpen) { LayerMenu(state) { layerMenuOpen = false } }
-        Presence(settingsOpen) { ProjectSettingsPopup(state, onMediaSlots = { mediaSlotsOpen = true }) { settingsOpen = false } }
+        Presence(settingsOpen) { ProjectSettingsPopup(state, onMediaSlots = { mediaSlotsOpen = true }, onMepHub = { mepHubOpen = true }) { settingsOpen = false } }
     }
     if (mediaSlotsOpen) {
         MediaSlotsDialog(state) { mediaSlotsOpen = false }
+    }
+    if (mepHubOpen) {
+        MepHubDialog(state) { mepHubOpen = false }
     }
 }
 

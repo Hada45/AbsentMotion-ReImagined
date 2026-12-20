@@ -1,0 +1,88 @@
+package app.absentmotion.mep
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+interface MepTransport {
+    val connected: StateFlow<Boolean>
+    suspend fun joinRoom(repoId: String, roomCode: String, localPeer: MepPeerPresence)
+    suspend fun leaveRoom(repoId: String)
+    suspend fun broadcastPresence(repoId: String, presence: MepPeerPresence)
+    suspend fun announceCommit(repoId: String, commit: MepCommit)
+}
+
+object MepPresenceHub {
+    private val peerFlows = ConcurrentHashMap<String, MutableStateFlow<List<MepPeerPresence>>>()
+    private val notifFlows = ConcurrentHashMap<String, MutableStateFlow<List<MepNotification>>>()
+    private val maxNotifications = 50
+
+    fun peersFlow(repoId: String): StateFlow<List<MepPeerPresence>> =
+        peerFlows.computeIfAbsent(repoId) { MutableStateFlow(emptyList()) }.asStateFlow()
+
+    fun notificationsFlow(repoId: String): StateFlow<List<MepNotification>> =
+        notifFlows.computeIfAbsent(repoId) { MutableStateFlow(emptyList()) }.asStateFlow()
+
+    fun updatePeer(repoId: String, peer: MepPeerPresence, notifyOnline: Boolean = true) {
+        val flow = peerFlows.computeIfAbsent(repoId) { MutableStateFlow(emptyList()) }
+        var cameOnline = false
+        flow.update { current ->
+            val prev = current.firstOrNull { it.peerId == peer.peerId }
+            cameOnline = notifyOnline && (prev == null || prev.activity == MepPeerActivity.Offline) && peer.activity != MepPeerActivity.Offline
+            val next = current.filterNot { it.peerId == peer.peerId } + peer
+            next.sortedWith(
+                compareBy<MepPeerPresence> { it.activity == MepPeerActivity.Offline }
+                    .thenByDescending { it.isHost }
+                    .thenBy { it.displayName.lowercase() },
+            )
+        }
+        if (cameOnline) {
+            val status = if (peer.activePartId != null) "${peer.displayName} is online (${peer.activePartId})" else "${peer.displayName} is online"
+            pushNotification(repoId, status, "Connected to MEP room", peer.activePartId)
+        }
+    }
+
+    fun markPeerOffline(repoId: String, peerId: String, now: Long = System.currentTimeMillis()) {
+        val flow = peerFlows[repoId] ?: return
+        flow.update { current ->
+            current.map { if (it.peerId == peerId) it.copy(activity = MepPeerActivity.Offline, lastSeenMs = now) else it }
+        }
+    }
+
+    fun onlinePeers(repoId: String): List<MepPeerPresence> =
+        peerFlows[repoId]?.value.orEmpty().filter { it.activity != MepPeerActivity.Offline }
+
+    fun pushNotification(
+        repoId: String,
+        title: String,
+        detail: String,
+        partId: String? = null,
+        now: Long = System.currentTimeMillis(),
+    ): MepNotification {
+        val item = MepNotification(
+            id = UUID.randomUUID().toString(),
+            title = title,
+            detail = detail,
+            partId = partId,
+            timestamp = now,
+            unread = true,
+        )
+        val flow = notifFlows.computeIfAbsent(repoId) { MutableStateFlow(emptyList()) }
+        flow.update { current -> (listOf(item) + current).take(maxNotifications) }
+        return item
+    }
+
+    fun markAllRead(repoId: String) {
+        notifFlows[repoId]?.update { list -> list.map { if (it.unread) it.copy(unread = false) else it } }
+    }
+
+    fun unreadCount(repoId: String): Int = notifFlows[repoId]?.value.orEmpty().count { it.unread }
+
+    fun clear(repoId: String) {
+        peerFlows.remove(repoId)
+        notifFlows.remove(repoId)
+    }
+}

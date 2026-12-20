@@ -35,6 +35,8 @@ data class ProjectInfo(
 class ProjectStore(private val root: File, private val dropProxies: (Collection<String>, (String) -> Boolean) -> Unit = { _, _ -> }) {
     constructor(context: Context) : this(context.filesDir, proxyDropper(context.applicationContext))
 
+    internal val rootDir: File get() = root
+
     private val dir = File(root, "projects").apply { mkdirs() }
 
     private val listed = ConcurrentHashMap<String, ProjectInfo>()

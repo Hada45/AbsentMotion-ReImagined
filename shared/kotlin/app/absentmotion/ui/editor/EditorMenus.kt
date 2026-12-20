@@ -507,7 +507,7 @@ private class FixedPosition(private val at: IntOffset) : PopupPositionProvider {
 }
 
 @Composable
-internal fun ProjectSettingsPopup(state: EditorState, onMediaSlots: () -> Unit = {}, onDismiss: () -> Unit) {
+internal fun ProjectSettingsPopup(state: EditorState, onMediaSlots: () -> Unit = {}, onMepHub: () -> Unit = {}, onDismiss: () -> Unit) {
     val density = LocalDensity.current
     val window = LocalWindowInfo.current.containerSize
     val top = WindowInsets.statusBars.getTop(density)
@@ -516,33 +516,43 @@ internal fun ProjectSettingsPopup(state: EditorState, onMediaSlots: () -> Unit =
     val position = remember(top) { FixedPosition(IntOffset(0, top)) }
     Popup(position, onDismiss, PopupProperties(focusable = true)) {
         Box(Modifier.size(area).presenceScrim(Color.Black.copy(alpha = 0.3f)).pointerInput(Unit) { detectTapGestures { onDismiss() } }) {
-            SettingsPanel(state, onMediaSlots, onDismiss, Modifier.align(Alignment.BottomCenter).presence(slide = 1f, fade = false))
+            SettingsPanel(state, onMediaSlots, onMepHub, onDismiss, Modifier.align(Alignment.BottomCenter).presence(slide = 1f, fade = false))
         }
     }
 }
 
 @Composable
-private fun SettingsPanel(state: EditorState, onMediaSlots: () -> Unit, onDismiss: () -> Unit, modifier: Modifier) {
+private fun SettingsPanel(state: EditorState, onMediaSlots: () -> Unit, onMepHub: () -> Unit, onDismiss: () -> Unit, modifier: Modifier) {
     if (state.inGroup) {
         GroupSettingsPanel(state, onDismiss, modifier)
         return
     }
     val scene = state.scene
+    val context = LocalContext.current
     val focus = LocalFocusManager.current
+    val mepProject = remember(state.projectId) { app.absentmotion.mep.MepRepo(state.store).findByMasterProject(state.projectId) }
+    val specLocked = mepProject?.spec?.locked == true
     val derived = aspectOf(scene.width, scene.height)
     var custom by remember { mutableStateOf(derived == CUSTOM) }
     val aspect = if (custom) CUSTOM else derived
     val resolution = minOf(scene.width, scene.height)
-    fun change(width: Int = scene.width, height: Int = scene.height, fps: Int = scene.fps, bgColor: Int = scene.bgColor) =
+    fun change(width: Int = scene.width, height: Int = scene.height, fps: Int = scene.fps, bgColor: Int = scene.bgColor) {
+        if (specLocked && (width != scene.width || height != scene.height || fps != scene.fps)) {
+            Toast.makeText(context, context.getString(R.string.mep_hub_spec_locked_toast), Toast.LENGTH_SHORT).show()
+            return
+        }
         state.changeSettings(width, height, fps, bgColor)
+    }
     fun resize(ratio: Aspect, short: Int) {
         val (w, h) = sizeFor(ratio, short)
         change(width = w, height = h)
     }
     Column(
-        modifier.fillMaxWidth().height(if (scene.isElement) 497.dp else 427.dp).clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).background(MenuBg)
+        modifier.fillMaxWidth().heightIn(max = if (scene.isElement) 560.dp else 490.dp).clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)).background(MenuBg)
+            .verticalScroll(rememberScrollState())
             .pointerInput(Unit) { detectTapGestures { } }
-            .padding(horizontal = if (LocalWide.current) ((androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp - 420.dp) / 2).coerceAtLeast(0.dp) else 0.dp),
+            .padding(horizontal = if (LocalWide.current) ((androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp - 420.dp) / 2).coerceAtLeast(0.dp) else 0.dp)
+            .padding(bottom = 16.dp),
     ) {
         Box(Modifier.size(40.dp).clickable(onClick = onDismiss), Alignment.Center) {
             Icon(ChromeIcons.Close, stringResource(R.string.action_close), Modifier.size(24.dp), tint = Am.OnDark)
@@ -610,6 +620,24 @@ private fun SettingsPanel(state: EditorState, onMediaSlots: () -> Unit, onDismis
             ) {
                 Text(stringResource(R.string.media_slots_action), Modifier.weight(1f), color = Am.Navy, fontSize = 15.sp, maxLines = 1)
                 Icon(ChromeIcons.ChevronRight, null, Modifier.size(24.dp), tint = Am.Navy)
+            }
+        }
+        if (!scene.isElement) {
+            Spacer(Modifier.height(10.dp))
+            SettingRow(stringResource(R.string.mep_hub_title)) {
+                Row(
+                    Modifier.fillMaxSize().clip(FieldShape).background(Am.Card).clickable { onDismiss(); onMepHub() }.padding(start = 10.dp, end = 4.5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        stringResource(if (mepProject != null) R.string.mep_hub_action_open else R.string.mep_hub_action_setup),
+                        Modifier.weight(1f),
+                        color = Am.Navy,
+                        fontSize = 15.sp,
+                        maxLines = 1,
+                    )
+                    Icon(ChromeIcons.ChevronRight, null, Modifier.size(24.dp), tint = Am.Navy)
+                }
             }
         }
         if (scene.isElement) {
