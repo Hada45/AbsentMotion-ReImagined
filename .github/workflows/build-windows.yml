@@ -1,0 +1,214 @@
+name: Build Windows x64 Setup
+
+on:
+  push:
+    branches:
+      - 'feat/mep-hub'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional existing GitHub release tag to attach Windows setup assets to (leave empty for artifact only)
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      SKIA_COMMIT: 95ee33d7ec7791ab9c071675710a14fe6408ae4f
+      SKIA_DIR: C:\skia
+      FFAMP_DEPS: C:\ffamp-deps
+      JBR_URL: https://cache-redirector.jetbrains.com/intellij-jbr/jbrsdk-21.0.9-windows-x64-b1038.91.tar.gz
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install ninja, nasm, and verify LLVM + VS Build Tools
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) { choco install nasm -y --no-progress }
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) {
+            choco install llvm -y --no-progress
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio Build Tools not found" }
+          Write-Host "VS: $vs"
+          Write-Host "clang-cl: $(Test-Path 'C:\Program Files\LLVM\bin\clang-cl.exe')"
+          nasm -v
+          ninja --version
+
+      - name: Install JetBrains Runtime SDK 21 (JBR 21)
+        shell: pwsh
+        run: |
+          $archive = "C:\jbr21.tar.gz"
+          curl.exe -fsSL -o $archive "$env:JBR_URL"
+          New-Item -ItemType Directory -Force -Path C:\jbr21-stage | Out-Null
+          tar -xzf $archive -C C:\jbr21-stage
+          $root = Get-ChildItem C:\jbr21-stage -Directory | Select-Object -First 1
+          Move-Item $root.FullName C:\jbr21
+          Remove-Item $archive, C:\jbr21-stage -Recurse -Force
+          if (-not (Test-Path "C:\jbr21\bin\jpackage.exe")) { throw "jpackage.exe missing in JBR21" }
+          if (-not (Test-Path "C:\jbr21\include\win32\jni_md.h")) { throw "jni_md.h missing in JBR21" }
+          "JAVA_HOME=C:\jbr21" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "C:\jbr21\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "C:\jbr21\bin\java.exe" -version
+
+      - name: Cache Rust cargo and mep_p2p target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/mep_p2p/target
+          key: win-rust-mep-p2p-${{ hashFiles('native/mep_p2p/Cargo.lock') }}
+          restore-keys: |
+            win-rust-mep-p2p-
+
+      - name: Build native Rust mep_p2p.dll (x86_64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo build --release --manifest-path native/mep_p2p/Cargo.toml
+          New-Item -ItemType Directory -Force -Path pc\build\native | Out-Null
+          Copy-Item native\mep_p2p\target\release\mep_p2p.dll pc\build\native\mep_p2p.dll -Force
+          Get-Item pc\build\native\mep_p2p.dll | Select-Object Name, Length
+
+      - name: Cache Skia Windows build
+        id: cache-skia
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\skia\include
+            C:\skia\modules
+            C:\skia\src
+            C:\skia\third_party\externals\expat\expat\lib
+            C:\skia\third_party\externals\icu\source\common
+            C:\skia\third_party\externals\vulkan-headers\include
+            C:\skia\out\win-ft-x64
+            C:\skia\out\win-x64
+          key: win-skia-${{ env.SKIA_COMMIT }}-${{ hashFiles('windows/skia-args.gn', 'tools/skia-patches/*.patch') }}
+
+      - name: Build Skia for Windows (x64)
+        if: steps.cache-skia.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          New-Item -ItemType Directory -Force -Path C:\skia | Out-Null
+          git init -q C:\skia
+          git -C C:\skia remote add origin https://skia.googlesource.com/skia
+          git -C C:\skia fetch -q --depth 1 origin $env:SKIA_COMMIT
+          git -C C:\skia checkout -q FETCH_HEAD
+
+          python "$root\tools\skia_sync.py" C:\skia
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Push-Location C:\skia
+          foreach ($p in Get-ChildItem "$root\tools\skia-patches\*.patch" | Sort-Object Name) {
+            git apply --check $p.FullName 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              git apply $p.FullName
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
+          python bin/fetch-gn
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) -replace '\\', '/'
+          $clangWin = 'C:/Program Files/LLVM'
+
+          New-Item -ItemType Directory -Force -Path out\win-ft-x64, out\win-x64 | Out-Null
+          $header = @(
+            'target_cpu = "x64"',
+            "clang_win = `"$clangWin`"",
+            "win_vc = `"$vs/VC`""
+          )
+          $baseArgs = Get-Content "$root\windows\skia-args.gn"
+          ($header + $baseArgs) | Set-Content -Path out\win-ft-x64\args.gn -Encoding ascii
+
+          .\bin\gn.exe gen out\win-ft-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ninja -C out\win-ft-x64 skia skparagraph skshaper skunicode_core skunicode_icu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $icu = Get-ChildItem out\win-ft-x64 -Recurse -Filter "icudtl.dat" | Select-Object -First 1
+          if (-not $icu) {
+            $icu = Get-ChildItem third_party\externals\icu -Recurse -Filter "icudtl.dat" | Select-Object -First 1
+          }
+          if (-not $icu) { throw "icudtl.dat not found after Skia build" }
+          Copy-Item $icu.FullName out\win-x64\icudtl.dat -Force
+          Get-ChildItem out\win-ft-x64\*.lib | Select-Object Name, Length
+          Pop-Location
+
+      - name: Cache FFamp Windows deps
+        id: cache-ffamp
+        uses: actions/cache@v4
+        with:
+          path: C:\ffamp-deps
+          key: win-ffamp-deps-${{ hashFiles('third_party/FFamp/third_party/build_windows.sh') }}
+
+      - name: Build FFamp Windows deps
+        if: steps.cache-ffamp.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process') }
+          }
+          $env:PATH = "C:\Program Files\NASM;C:\Program Files\LLVM\bin;$env:PATH"
+          $env:MSYS2_PATH_TYPE = "inherit"
+          $bash = "C:\Program Files\Git\bin\bash.exe"
+          & $bash -c "third_party/FFamp/third_party/build_windows.sh C:/ffamp-deps C:/ffamp-work"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item C:\ffamp-work -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Ensure Android API jar is available for desktop compilation
+        shell: pwsh
+        run: |
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { "C:\Android\android-sdk" }
+          $jar = Get-ChildItem "$sdk\platforms" -Recurse -Filter "android.jar" -ErrorAction SilentlyContinue | Select-Object -Last 1
+          if (-not $jar) { throw "android.jar not found under $sdk" }
+          Write-Host "Using Android API jar: $($jar.FullName)"
+          "ANDROID_HOME=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build AbsentMotion Windows Distributable & Setup (.exe + .ampack)
+        shell: pwsh
+        run: |
+          Push-Location pc
+          .\gradlew.bat createDistributable packageAmpack --no-daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          Write-Host "=== Bundled native libs check ==="
+          Get-ChildItem pc\build\compose\binaries\main\app\AbsentMotion -Recurse -Include "amdesktop.dll","mep_p2p.dll","icudtl.dat","AbsentMotion.exe" | Select-Object FullName, Length
+          Write-Host "=== Setup artifacts ==="
+          Get-ChildItem pc\build\compose\binaries\main\ampack | Select-Object Name, Length
+
+      - name: Upload Windows Setup & Ampack artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AbsentMotion-Windows-x64
+          path: |
+            pc/build/compose/binaries/main/ampack/*.exe
+            pc/build/compose/binaries/main/ampack/*.ampack
+          retention-days: 30
+
+      - name: Attach to GitHub Release (if release_tag specified)
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release upload "${{ inputs.release_tag }}" pc/build/compose/binaries/main/ampack/*.exe pc/build/compose/binaries/main/ampack/*.ampack --clobber

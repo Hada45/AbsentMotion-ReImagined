@@ -75,22 +75,71 @@ internal fun DeskNewProject(
 ) {
     val context = LocalContext.current
     val form = remember(opening) { Form(settings.newProject, existingTitles, DefaultNames(context), initialElement) }
+    val mepRepo = remember(store) { app.absentmotion.mep.MepRepo(store) }
+    LaunchedEffect(opening) { form.editorName = mepRepo.localIdentity().displayName }
     val scope = rememberCoroutineScope()
     var creating by remember { mutableStateOf(false) }
+    val findRoom: () -> Unit = find@{
+        val code = form.joinRoomCode.trim()
+        if (code.isEmpty() || form.joinSearching) return@find
+        form.joinSearching = true
+        form.joinError = null
+        form.joinCheckedPreview = null
+        form.joinSelectedPartId = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                app.absentmotion.mep.MepP2pSync.lookupRemoteRoom(mepRepo, code)
+            }
+            form.joinSearching = false
+            res.onSuccess { preview ->
+                form.joinCheckedPreview = preview
+                form.joinError = null
+                form.joinSelectedPartId = preview.project.parts
+                    .firstOrNull { it.status == app.absentmotion.mep.MepPartStatus.Open }?.id
+                    ?: preview.project.parts.firstOrNull()?.id
+            }.onFailure { err ->
+                form.joinError = err.message ?: context.getString(R.string.mep_hub_room_not_found)
+            }
+        }
+    }
     val create: () -> Unit = create@{
         if (creating) return@create
+        if (form.collab && form.collabJoin && form.joinCheckedRoom == null) {
+            findRoom()
+            return@create
+        }
         creating = true
         form.commitSides()
         settings.newProject = form.choice()
-        val scene = form.scene()
         scope.launch {
             val id = try {
-                withContext(Dispatchers.IO) { store.create(scene) }
+                withContext(Dispatchers.IO) {
+                    if (!form.collab) {
+                        store.create(form.scene())
+                    } else if (form.collabJoin) {
+                        val preview = form.joinCheckedPreview ?: error("Room not selected")
+                        val partId = form.joinSelectedPartId ?: preview.project.parts.firstOrNull()?.id ?: error("No part available")
+                        app.absentmotion.mep.MepP2pSync.joinRemoteRoom(mepRepo, store, preview, partId, form.editorName)
+                    } else {
+                        val idInfo = mepRepo.setDisplayName(form.editorName)
+                        val scene = form.scene()
+                        val projectId = store.create(scene)
+                        mepRepo.createFromProject(
+                            masterProjectId = projectId,
+                            scene = scene,
+                            hostName = idInfo.displayName,
+                            partRanges = emptyList(),
+                            published = false,
+                        )
+                        app.absentmotion.mep.MepSession.focusPart(projectId, null)
+                        projectId
+                    }
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 creating = false
                 throw e
             } catch (e: Exception) {
-                app.absentmotion.platform.Toast.makeText(context, context.getString(R.string.home_create_project_failed), app.absentmotion.platform.Toast.LENGTH_LONG).show()
+                app.absentmotion.platform.Toast.makeText(context, e.message ?: context.getString(R.string.home_create_project_failed), app.absentmotion.platform.Toast.LENGTH_LONG).show()
                 creating = false
                 return@launch
             }
@@ -98,10 +147,144 @@ internal fun DeskNewProject(
             onOpen(id)
         }
     }
-    DeskModal(onClose, onEnter = create) {
-        DeskDialogHeader(stringResource(if (form.element) R.string.desk_new_asset else R.string.home_new_project), onClose)
+    val canSubmit = !creating && (!form.collab || !form.collabJoin || (!form.joinSearching && form.joinRoomCode.isNotBlank()))
+    val primaryLabel = when {
+        form.collab && form.collabJoin && form.joinSearching -> "Connecting P2P…"
+        form.collab && form.collabJoin && form.joinCheckedRoom == null -> stringResource(R.string.mep_hub_find_room)
+        form.collab && form.collabJoin -> stringResource(R.string.newproject_join_mep_room)
+        form.collab -> stringResource(R.string.newproject_create_mep_room)
+        form.element -> stringResource(R.string.desk_create_asset)
+        else -> stringResource(R.string.desk_create_project)
+    }
+    DeskModal(onClose, onEnter = { if (canSubmit) create() }) {
+        DeskDialogHeader(
+            when {
+                form.collab -> stringResource(R.string.mep_hub_title)
+                form.element -> stringResource(R.string.desk_new_asset)
+                else -> stringResource(R.string.home_new_project)
+            },
+            onClose,
+        )
         Column(Modifier.weight(1f).fillMaxWidth().deskVerticalScroll(color = Am.Navy).padding(horizontal = 24.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
             TypeToggle(form)
+            if (form.collab) {
+                Row(
+                    Modifier.fillMaxWidth().height(36.dp).background(Am.HomeBg, RoundedCornerShape(10.dp)).border(1.dp, Am.HomeLine, RoundedCornerShape(10.dp)).padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Segment(stringResource(R.string.newproject_collab_host), !form.collabJoin, Modifier.weight(1f)) { form.collabJoin = false }
+                    Segment(stringResource(R.string.newproject_collab_join), form.collabJoin, Modifier.weight(1f)) { form.collabJoin = true }
+                }
+                if (form.collabJoin) {
+                    @Suppress("DEPRECATION")
+                    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(stringResource(R.string.mep_hub_room_code_label), color = Am.HomeMid, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                DeskButton(stringResource(R.string.mep_hub_paste), {
+                                    val clip = clipboard.getText()?.text?.trim().orEmpty()
+                                    if (clip.isNotEmpty()) {
+                                        form.joinRoomCode = clip
+                                        form.joinCheckedPreview = null
+                                        form.joinError = null
+                                        form.joinSelectedPartId = null
+                                    }
+                                }, minWidth = 64.dp, height = 28.dp)
+                                DeskButton(
+                                    if (form.joinSearching) "…" else stringResource(R.string.mep_hub_find_room),
+                                    findRoom,
+                                    primary = true,
+                                    minWidth = 84.dp,
+                                    height = 28.dp,
+                                    enabled = !form.joinSearching && form.joinRoomCode.isNotBlank(),
+                                )
+                            }
+                        }
+                        BasicTextField(
+                            value = form.joinRoomCode,
+                            onValueChange = {
+                                form.joinRoomCode = it
+                                form.joinCheckedPreview = null
+                                form.joinError = null
+                                form.joinSelectedPartId = null
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(color = Am.Navy, fontSize = 13.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace).withUiFont(),
+                            cursorBrush = SolidColor(Am.Accent),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.HomeBg).border(1.dp, Am.HomeLine, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                        form.joinError?.let { Text(it, color = Color(0xFFEF4444), fontSize = 12.sp) }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(stringResource(R.string.mep_hub_display_name), color = Am.HomeMid, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        BasicTextField(
+                            value = form.editorName,
+                            onValueChange = { form.editorName = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = Am.Navy, fontSize = 13.sp).withUiFont(),
+                            cursorBrush = SolidColor(Am.Accent),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.HomeBg).border(1.dp, Am.HomeLine, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                    form.joinCheckedRoom?.let { found ->
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Am.HomeBg).border(1.dp, Am.HomeLine, RoundedCornerShape(10.dp)).padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("${found.title} • ${found.spec.width}×${found.spec.height} ${found.spec.fps}fps", color = Am.Navy, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.mep_hub_available_parts), color = Am.HomeMid, fontSize = 12.sp)
+                            found.parts.forEach { part ->
+                                val selected = form.joinSelectedPartId == part.id
+                                Row(
+                                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) Am.Accent.copy(alpha = 0.16f) else Am.HomePanel)
+                                        .border(1.dp, if (selected) Am.Accent else Am.HomeLine, RoundedCornerShape(8.dp))
+                                        .clickable { form.joinSelectedPartId = part.id }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text("${part.label} (${part.startMs / 1000.0}s – ${part.endMs / 1000.0}s)", color = Am.Navy, fontSize = 12.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                                    Text(part.assigneeName ?: part.status.name, color = if (part.status == app.absentmotion.mep.MepPartStatus.Open) Color(0xFF16A34A) else Am.HomeMid, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    NameRow(form)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(stringResource(R.string.mep_hub_display_name), color = Am.HomeMid, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        BasicTextField(
+                            value = form.editorName,
+                            onValueChange = { form.editorName = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = Am.Navy, fontSize = 13.sp).withUiFont(),
+                            cursorBrush = SolidColor(Am.Accent),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.HomeBg).border(1.dp, Am.HomeLine, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.desk_aspect_ratio), color = Am.HomeMid, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Aspects.forEach { a -> AspectTile(a, form.aspect == a.key) { form.aspect = a.key } }
+                            AspectTile(null, form.aspect == CUSTOM) { form.aspect = CUSTOM }
+                        }
+                    }
+                    val (w, h) = form.size
+                    FormRow(stringResource(R.string.newproject_resolution), "${stringResource(R.string.newproject_canvas_size)}: $w × $h") {
+                        if (form.aspect == CUSTOM) CustomSize(form)
+                        else DeskDropdown(
+                            Resolutions.firstOrNull { it.first == form.resolution }?.second ?: "${form.resolution}p", Resolutions, { it.second }, Resolutions.firstOrNull { it.first == form.resolution },
+                            { form.resolution = it.first }, Modifier.fillMaxWidth(),
+                        )
+                    }
+                    FormRow(stringResource(R.string.newproject_frame_rate), null) {
+                        DeskDropdown("${form.fps} fps", FrameRates, { "$it fps" }, form.fps, { form.fps = it }, Modifier.fillMaxWidth())
+                    }
+                    Text(stringResource(R.string.mep_hub_host_timeline_hint), color = Am.HomeMid, fontSize = 12.sp, lineHeight = 16.sp)
+                }
+            } else {
             NameRow(form)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(R.string.desk_aspect_ratio), color = Am.HomeMid, fontSize = 13.sp, fontWeight = FontWeight.Medium)
@@ -133,11 +316,12 @@ internal fun DeskNewProject(
                     leading = { item -> Swatch(item?.argb ?: shown.argb) },
                 )
             }
+            }
         }
         DeskDivider()
         Row(Modifier.fillMaxWidth().padding(16.dp), Arrangement.spacedBy(10.dp, Alignment.End)) {
             DeskButton(stringResource(R.string.cancel), onClose, minWidth = 96.dp, height = 38.dp)
-            DeskButton(stringResource(if (form.element) R.string.desk_create_asset else R.string.desk_create_project), create, primary = true, minWidth = 140.dp, height = 38.dp, enabled = !creating)
+            DeskButton(primaryLabel, create, primary = true, minWidth = 140.dp, height = 38.dp, enabled = canSubmit)
         }
     }
 }
@@ -146,8 +330,9 @@ internal fun DeskNewProject(
 private fun TypeToggle(form: Form) {
     val shape = RoundedCornerShape(10.dp)
     Row(Modifier.fillMaxWidth().height(40.dp).background(Am.HomeBg, shape).border(1.dp, Am.HomeLine, shape).padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Segment(titleCase(stringResource(R.string.newproject_segment_project)), !form.element, Modifier.weight(1f)) { form.switchType(false) }
-        Segment(titleCase(stringResource(R.string.newproject_segment_asset)), form.element, Modifier.weight(1f)) { form.switchType(true) }
+        Segment(titleCase(stringResource(R.string.newproject_segment_project)), form.mode == SheetMode.Project, Modifier.weight(1f)) { form.switchMode(SheetMode.Project) }
+        Segment(titleCase(stringResource(R.string.newproject_segment_asset)), form.mode == SheetMode.Asset, Modifier.weight(1f)) { form.switchMode(SheetMode.Asset) }
+        Segment(titleCase(stringResource(R.string.newproject_segment_collab)), form.mode == SheetMode.Collab, Modifier.weight(1f)) { form.switchMode(SheetMode.Collab) }
     }
 }
 

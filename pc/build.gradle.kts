@@ -167,6 +167,7 @@ val prepareResources = tasks.register<Sync>("prepareResources") {
     from("../android/src/foss/assets/absent_bg.abg") { into("assets") }
     from("../shared/res") { into("res"); include("values*/strings.xml") }
     from("build/$nativeDir/$nativeName")
+    from("build/$nativeDir") { include("mep_p2p.dll", "libmep_p2p.so", "libmep_p2p.dylib") }
     if (isWindows) from("build/native") { include("icudtl.dat") }
 }
 tasks.matching { it.name == "createDistributable" || it.name.startsWith("prepareAppResources") }.configureEach { dependsOn(prepareResources) }

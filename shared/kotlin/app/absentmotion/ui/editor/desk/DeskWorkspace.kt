@@ -202,11 +202,13 @@ private fun DeskWorkspaceBody(state: EditorState, onExit: () -> Unit, library: A
                 }
             }
             DeskDivider(false, DividerDrag({ timelineHeight.value }, { TimelineMinDp }, { maxHeight.value * .6f }, -1, timelineBounce) { timelineFraction = (it / maxHeight.value).coerceIn(.1f, .6f) })
+            MepHostSetupBar(state)
             Timeline(state, Modifier.fillMaxWidth().height(timelineHeight).rubber(timelineBounce, false, 1f).tutorialTarget("timeline"))
         }
         app.absentmotion.platform.BackHandler(!both && state.drawing !is PointMode && (soloLibrary || soloInspector)) { if (soloInspector) soloInspector = false else soloLibrary = false }
         DeskDropGhost { rootOrigin }
         if (settings) DeskProject(state) { settings = false }
+        if (DeskMepHub.open) MepHubDialog(state) { DeskMepHub.open = false }
         if (state.effectBrowserOpen) DeskDialog(null, onDismiss = { state.effectBrowserOpen = false }) { app.absentmotion.ui.editor.effects.EffectBrowser(state) }
         if (state.quickEffectsOpen) app.absentmotion.ui.editor.effects.QuickEffectsPalette(state) { state.quickEffectsOpen = false }
         state.tutorialAnimation?.let { id ->
@@ -298,15 +300,89 @@ private fun DeskInspectorRail(open: () -> Unit) {
 }
 
 internal object DeskGear { var open by mutableStateOf(false) }
+internal object DeskMepHub { var open by mutableStateOf(false) }
 
 @Composable
 internal fun RowScope.DeskTopBar(state: EditorState, onExit: () -> Unit, menu: @Composable () -> Unit) {
+    val mepRepo = remember(state.store) { app.absentmotion.mep.MepRepo(state.store) }
+    val mepProject = remember(state.projectId, DeskMepHub.open) { mepRepo.findByMasterProject(state.projectId) }
+    val mepPeers by remember(mepProject?.repoId) {
+        val id = mepProject?.repoId
+        if (id != null) app.absentmotion.mep.MepPresenceHub.peersFlow(id)
+        else kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+    }.collectAsState()
+    val mepNotifs by remember(mepProject?.repoId) {
+        val id = mepProject?.repoId
+        if (id != null) app.absentmotion.mep.MepPresenceHub.notificationsFlow(id)
+        else kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+    }.collectAsState()
+    LaunchedEffect(mepProject?.repoId) {
+        val proj = mepProject ?: return@LaunchedEffect
+        app.absentmotion.mep.MepP2pSync.resumeRoomAsync(mepRepo, proj)
+    }
     DeskIcon(ChromeIcons.Exit, stringResource(R.string.topbar_exit_to_project_list), action = onExit)
     menu()
     Row(Modifier.weight(1f).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         if (state.inGroup) GroupCrumbs(state, 14.sp) { it() }
         else Text(state.project.title, Modifier.weight(1f, fill = false), color = Am.OnDark, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text("${state.scene.width} × ${state.scene.height} · ${state.scene.fps} fps", Modifier.padding(start = 12.dp), color = Am.OnDarkDim, fontSize = 12.sp, maxLines = 1, softWrap = false)
+    }
+    if (mepProject != null) {
+        val online = mepPeers.count { it.activity != app.absentmotion.mep.MepPeerActivity.Offline }.coerceAtLeast(1)
+        val unread = mepNotifs.count { it.unread }
+        val activePart = app.absentmotion.mep.MepSession.activePart(state.projectId)
+        val partLoopOn = app.absentmotion.mep.MepSession.isLoopingPart(state.projectId)
+        if (activePart != null) {
+            Box(
+                Modifier
+                    .padding(end = 4.dp)
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (partLoopOn) Am.Accent.copy(alpha = 0.25f) else Am.Field)
+                    .clickable { app.absentmotion.mep.MepSession.toggleLoopPart(state.projectId) }
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("↻", color = if (partLoopOn) Am.Accent else Am.OnDarkDim, fontSize = 12.sp, maxLines = 1)
+            }
+        }
+        Row(
+            Modifier
+                .padding(end = 6.dp)
+                .height(26.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Am.Field)
+                .clickable { DeskMepHub.open = true }
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(7.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0xFF22C55E)))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (activePart != null) "${activePart.label} • $online" else "MEP $online",
+                color = Am.OnDark,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            if (unread > 0) {
+                Spacer(Modifier.width(5.dp))
+                Box(Modifier.size(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Am.Accent))
+            }
+        }
+    } else {
+        Box(
+            Modifier
+                .padding(end = 6.dp)
+                .height(26.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Am.Field)
+                .clickable { DeskMepHub.open = true }
+                .padding(horizontal = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("MEP", color = Am.OnDarkDim, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        }
     }
     Box(Modifier.tutorialTarget("undo")) { DeskIcon(ChromeIcons.Undo, deskShortcut(R.string.play_undo, deskKeys("Undo", "${DeskMod}Z")), state.canUndo, shortcut = Shortcut.Undo) { state.undo() } }
     Box(Modifier.tutorialTarget("redo")) { DeskIcon(ChromeIcons.Redo, deskShortcut(R.string.play_redo, deskKeys("Redo", DeskRedoKeys)), state.canRedo, shortcut = Shortcut.Redo) { state.redo() } }
