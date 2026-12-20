@@ -432,7 +432,12 @@ private fun Playback(state: EditorState) {
     }
     LaunchedEffect(state.playing) {
         if (!state.playing) return@LaunchedEffect
-        if (state.frame >= state.scene.lastFrame) state.frame = 0
+        val initialPart = if (state.inGroup) null else app.absentmotion.mep.MepSession.activePart(state.projectId)
+        if (initialPart != null && app.absentmotion.mep.MepSession.isLoopingPart(state.projectId)) {
+            val ps = state.scene.frameAt(initialPart.startMs)
+            val pe = state.scene.frameAt(initialPart.endMs).coerceAtMost(state.scene.lastFrame)
+            if (state.frame < ps || state.frame >= pe) state.frame = ps
+        } else if (state.frame >= state.scene.lastFrame) state.frame = 0
         val audio = state.engine.audio
         audio?.quality = state.settings.audioResampling
         try {
@@ -462,7 +467,17 @@ private fun Playback(state: EditorState) {
                 } else {
                     startFrame + previewFrameOffset(now - startNanos, fps, speed)
                 }
-                if (frame > state.scene.lastFrame) {
+                val livePart = if (state.inGroup) null else app.absentmotion.mep.MepSession.activePart(state.projectId)
+                val partLoopOn = livePart != null && app.absentmotion.mep.MepSession.isLoopingPart(state.projectId)
+                val partStartF = livePart?.let { state.scene.frameAt(it.startMs) } ?: 0
+                val partEndF = livePart?.let { state.scene.frameAt(it.endMs).coerceAtMost(state.scene.lastFrame) } ?: state.scene.lastFrame
+                if (partLoopOn && partEndF > partStartF && frame > partEndF) {
+                    startFrame = partStartF
+                    startMs = state.scene.frameStart(partStartF)
+                    startNanos = now
+                    audible = audio?.play(startMs.toDouble(), speed / 4.0) == true
+                    state.frame = partStartF
+                } else if (frame > state.scene.lastFrame) {
                     if (state.settings.loopingPlay && state.scene.lastFrame > 0) {
                         startFrame = 0
                         startMs = state.scene.frameStart(0)

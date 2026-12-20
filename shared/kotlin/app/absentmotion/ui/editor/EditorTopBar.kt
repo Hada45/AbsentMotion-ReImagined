@@ -199,6 +199,21 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
                 val online = mepPeers.count { it.activity != app.absentmotion.mep.MepPeerActivity.Offline }.coerceAtLeast(1)
                 val unread = mepNotifs.count { it.unread }
                 val activePart = app.absentmotion.mep.MepSession.activePart(state.projectId)
+                val partLoopOn = app.absentmotion.mep.MepSession.isLoopingPart(state.projectId)
+                if (activePart != null) {
+                    Box(
+                        Modifier
+                            .padding(end = 3.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (partLoopOn) Am.Accent.copy(alpha = 0.22f) else Am.Field)
+                            .clickable { act { app.absentmotion.mep.MepSession.toggleLoopPart(state.projectId) } }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .enterFade(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("↻", color = if (partLoopOn) Am.Accent else Am.OnDarkDim, fontSize = 11.sp, maxLines = 1)
+                    }
+                }
                 Row(
                     Modifier
                         .padding(end = 4.dp)

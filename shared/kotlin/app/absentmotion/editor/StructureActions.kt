@@ -88,13 +88,23 @@ private fun EditorState.numbered(base: String): String {
     return "$base ${(used.maxOrNull() ?: 0) + 1}"
 }
 
+internal fun EditorState.clampToActivePart(layer: Layer): Layer {
+    if (inGroup) return layer
+    val part = app.absentmotion.mep.MepSession.activePart(projectId) ?: return layer
+    val dur = (layer.endTime - layer.startTime).coerceAtLeast(1)
+    val start = if (layer.startTime in part.startMs until part.endMs) layer.startTime else part.startMs
+    val end = minOf(start + dur, part.endMs).coerceAtLeast(start + 1)
+    return if (start == layer.startTime && end == layer.endTime) layer
+    else layer.copy(node = layer.node.with("startTime", "$start").with("endTime", "$end"))
+}
+
 private fun EditorState.newLayerAttrs(label: String): LinkedHashMap<String, String> = linkedMapOf(
     "id" to "${Layer.newId()}", "label" to label,
     "startTime" to "${scene.frameStart(frame)}", "endTime" to "${scene.endTimeFor(frame, settings.defaultLayerDuration * 1000)}",
 )
 
 private fun EditorState.addAndSelect(node: XmlNode) {
-    val layer = Layer(node)
+    val layer = clampToActivePart(Layer(node))
     edit { it.add(layer) }
     selectedId = layer.id
     panel = EditorPanel.Tools

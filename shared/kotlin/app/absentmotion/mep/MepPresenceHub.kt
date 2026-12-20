@@ -11,6 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
 object MepSession {
     val projects = mutableStateMapOf<String, MepProject>()
     val focusedPartIds = mutableStateMapOf<String, String>()
+    val loopActivePart = mutableStateMapOf<String, Boolean>()
 
     fun bind(project: MepProject) {
         projects[project.masterProjectId] = project
@@ -19,6 +20,14 @@ object MepSession {
     fun focusPart(masterProjectId: String, partId: String?) {
         if (partId == null) focusedPartIds.remove(masterProjectId)
         else focusedPartIds[masterProjectId] = partId
+    }
+
+    fun isLoopingPart(masterProjectId: String): Boolean = loopActivePart[masterProjectId] ?: true
+
+    fun toggleLoopPart(masterProjectId: String): Boolean {
+        val next = !isLoopingPart(masterProjectId)
+        loopActivePart[masterProjectId] = next
+        return next
     }
 
     fun activePart(masterProjectId: String): MepPartSlot? {
@@ -30,6 +39,7 @@ object MepSession {
     fun unbind(masterProjectId: String) {
         projects.remove(masterProjectId)
         focusedPartIds.remove(masterProjectId)
+        loopActivePart.remove(masterProjectId)
     }
 }
 

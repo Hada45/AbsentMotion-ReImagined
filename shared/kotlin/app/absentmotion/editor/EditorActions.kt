@@ -65,7 +65,7 @@ fun EditorState.addShape(def: ShapeDef) {
             XmlNode("fillColor", mapOf("value" to randomColor())),
         ) + def.children.map { if (it.name == "path-stroke") it.withChild("color", XmlNode("color", mapOf("value" to randomColor()))) else it },
     )
-    edit { it.add(Layer(node)) }
+    edit { it.add(clampToActivePart(Layer(node))) }
     selectedId = id
     panel = EditorPanel.Tools
 }
@@ -472,7 +472,8 @@ fun EditorState.rename(title: String) = edit { it.withTitle(title) }
 fun EditorState.renameLayer(id: Long, label: String) = edit { it.update(id) { layer -> layer.withLabel(label) } }
 
 fun EditorState.addImage(media: MediaDeclaration) {
-    val layer = scene.imageLayer(media, frame, settings.defaultLayerDuration) ?: return
+    val raw = scene.imageLayer(media, frame, settings.defaultLayerDuration) ?: return
+    val layer = clampToActivePart(raw)
     edit { it.add(layer, listOf(media)) }
     selectedId = layer.id
     panel = EditorPanel.Tools

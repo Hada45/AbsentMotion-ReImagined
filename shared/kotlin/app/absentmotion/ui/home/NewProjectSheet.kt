@@ -616,14 +616,50 @@ private fun CollabSimpleField(label: String, value: String, onValueChange: (Stri
 @Composable
 private fun CollabJoinFields(form: Form) {
     val room = form.joinCheckedRoom
+    @Suppress("DEPRECATION")
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (room == null) {
-            CollabSimpleField(
-                label = stringResource(R.string.mep_hub_room_code_label),
-                value = form.joinRoomCode,
-                onValueChange = { form.joinRoomCode = it.uppercase(); form.joinNotFound = false },
-                placeholder = "AM-MEP-XXXX-XXXX",
-            )
+            Column(Modifier.padding(horizontal = 32.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(R.string.mep_hub_room_code_label), color = DimText, fontSize = 12.sp)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .clip(FieldShape)
+                        .background(Am.Card)
+                        .padding(start = 12.dp, end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        if (form.joinRoomCode.isEmpty()) Text("AM-MEP-XXXX-XXXX", color = DimText, fontSize = 14.sp)
+                        BasicTextField(
+                            value = form.joinRoomCode,
+                            onValueChange = { form.joinRoomCode = it.uppercase(); form.joinNotFound = false },
+                            singleLine = true,
+                            textStyle = TextStyle(color = Ink, fontSize = 14.sp).withUiFont(),
+                            cursorBrush = SolidColor(Am.Navy),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Am.SheetBg)
+                            .clickable {
+                                val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                                if (pasted.isNotEmpty()) {
+                                    form.joinRoomCode = pasted.uppercase()
+                                    form.joinNotFound = false
+                                }
+                            }
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                    ) {
+                        Text(stringResource(R.string.mep_hub_paste), color = Am.Accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
             CollabSimpleField(
                 label = stringResource(R.string.mep_hub_display_name),
                 value = form.editorName,
@@ -659,16 +695,41 @@ private fun CollabJoinFields(form: Form) {
                 Box(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Am.Card).padding(12.dp),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(room.title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                        Text(
-                            buildString {
-                                append("Host: ${room.hostName}")
-                                room.spec.masterAudioName?.let { append(" • ").append(it) }
-                            },
-                            color = DimText,
-                            fontSize = 11.sp,
-                        )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(room.title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                buildString {
+                                    append("Host: ${room.hostName}")
+                                    room.spec.masterAudioName?.let { append(" • ").append(it) }
+                                },
+                                color = DimText,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        if (room.parts.isNotEmpty()) {
+                            Row(
+                                Modifier.fillMaxWidth().height(16.dp).clip(RoundedCornerShape(5.dp)),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                room.parts.forEach { part ->
+                                    val selected = form.joinSelectedPartId == part.id
+                                    val open = part.status == app.absentmotion.mep.MepPartStatus.Open
+                                    val segColor = when {
+                                        selected -> Am.Accent
+                                        open -> Color(0xFF22C55E).copy(alpha = 0.65f)
+                                        else -> Am.Navy.copy(alpha = 0.3f)
+                                    }
+                                    Box(
+                                        Modifier
+                                            .weight(part.durationMs.coerceAtLeast(500).toFloat())
+                                            .fillMaxHeight()
+                                            .background(segColor)
+                                            .clickable { form.joinSelectedPartId = part.id },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 Text(stringResource(R.string.mep_hub_available_parts) + " (${room.parts.size})", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)

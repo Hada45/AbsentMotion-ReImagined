@@ -245,6 +245,36 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
     }
 
     @Synchronized
+    fun removeCutNear(repoId: String, timeMs: Int, toleranceMs: Int = 600): MepProject? {
+        val current = requireProject(repoId)
+        val sorted = current.parts.sortedBy { it.startMs }
+        if (sorted.size < 2) return null
+        var bestIdx = -1
+        var bestDist = Int.MAX_VALUE
+        for (i in 1 until sorted.size) {
+            val d = kotlin.math.abs(sorted[i].startMs - timeMs)
+            if (d <= toleranceMs && d < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        if (bestIdx < 0) return null
+        val ts = now()
+        val merged = sorted[bestIdx - 1].copy(endMs = sorted[bestIdx].endMs, updatedAt = ts)
+        val rebuilt = (sorted.take(bestIdx - 1) + merged + sorted.drop(bestIdx + 1)).mapIndexed { idx, slot ->
+            val num = idx + 1
+            val defaultOld = slot.label.startsWith("Part ")
+            slot.copy(
+                id = String.format(Locale.ROOT, "part-%02d", num),
+                label = if (defaultOld) "Part $num" else slot.label,
+            )
+        }
+        val updated = current.copy(parts = rebuilt, updatedAt = ts)
+        saveProject(updated)
+        return updated
+    }
+
+    @Synchronized
     fun undoLastCut(repoId: String): MepProject {
         val current = requireProject(repoId)
         val ts = now()
@@ -1104,6 +1134,9 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
                 .take(80)
                 .ifEmpty { "asset.bin" }
+
+        fun hasCutNear(project: MepProject, timeMs: Int, toleranceMs: Int = 600): Boolean =
+            project.parts.any { it.startMs > 0 && kotlin.math.abs(it.startMs - timeMs) <= toleranceMs }
 
         fun generateRoomCode(): String {
             fun block() = buildString(4) { repeat(4) { append(RoomAlphabet[RandomGen.nextInt(RoomAlphabet.length)]) } }

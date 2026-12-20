@@ -2382,11 +2382,16 @@ private fun DrawScope.drawMepPartsOverlay(
         val chipRadius = 4.dp.toPx()
         for (part in mep.parts) {
             val isFocused = active?.id == part.id
+            val isSetup = !mep.published
             val sx = time.x(part.startMs.toFloat())
             val ex = time.x(part.endMs.toFloat())
             if (ex < leftBound - 20f || sx > size.width + 20f) continue
-            val borderCol = if (isFocused) Am.Accent.copy(alpha = 0.85f) else Am.OnDark.copy(alpha = 0.16f)
-            val stroke = if (isFocused) accentW else lineW
+            val borderCol = when {
+                isFocused -> Am.Accent.copy(alpha = 0.85f)
+                isSetup -> Am.Accent.copy(alpha = 0.7f)
+                else -> Am.OnDark.copy(alpha = 0.16f)
+            }
+            val stroke = if (isFocused || isSetup) accentW else lineW
             if (sx in leftBound..size.width) {
                 drawLine(borderCol, Offset(sx, top), Offset(sx, size.height), stroke)
             }

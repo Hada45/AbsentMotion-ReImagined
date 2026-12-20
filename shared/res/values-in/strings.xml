@@ -3573,4 +3573,8 @@
     <string name="mep_hub_available_parts">Part Tersedia</string>
     <string name="mep_hub_room_not_found">Kode Room belum ditemukan di perangkat ini. Pastikan Host sudah membuatnya (sync P2P lintas perangkat hadir di Fase 2).</string>
     <string name="mep_hub_host_timeline_hint">Selanjutnya kamu akan masuk ke timeline untuk menambah lagu/video dan memotong batas tiap Part secara presisi.</string>
+    <string name="mep_hub_remove_cut">Hapus Potong</string>
+    <string name="mep_hub_paste">Tempel</string>
+    <string name="mep_hub_loop_part">Loop Part</string>
+    <string name="mep_hub_draft_badge">MEP Draft</string>
 </resources>

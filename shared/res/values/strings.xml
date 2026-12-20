@@ -3653,4 +3653,8 @@
     <string name="mep_hub_available_parts">Available Parts</string>
     <string name="mep_hub_room_not_found">Room code not found on this device. Make sure the Host has created it (P2P cross-device sync arrives in Phase 2).</string>
     <string name="mep_hub_host_timeline_hint">Next, you will enter the timeline to add your song or video and cut exact Part boundaries.</string>
+    <string name="mep_hub_remove_cut">Remove Cut</string>
+    <string name="mep_hub_paste">Paste</string>
+    <string name="mep_hub_loop_part">Part Loop</string>
+    <string name="mep_hub_draft_badge">MEP Draft</string>
 </resources>

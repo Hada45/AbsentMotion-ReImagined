@@ -549,6 +549,11 @@ private fun ProjectsPane(
         }
     }
     val context = LocalContext.current
+    val mepByMaster by produceState<Map<String, app.absentmotion.mep.MepProject>>(emptyMap(), version) {
+        value = withContext(Dispatchers.IO) {
+            app.absentmotion.mep.MepRepo(ProjectStore(context)).listProjects().associateBy { it.masterProjectId }
+        }
+    }
     var menu by remember { mutableStateOf<OpenMenu?>(null) }
     var deleting by remember { mutableStateOf<ProjectInfo?>(null) }
     var origin by remember { mutableStateOf(Offset.Zero) }
@@ -562,6 +567,7 @@ private fun ProjectsPane(
     val card: @Composable (ProjectInfo, Int, Modifier) -> Unit = { info, i, itemModifier ->
         ProjectCard(
             info, version, thumbs, itemModifier.enterOnce(seen, info.id, i), menuOpen = menu?.id == info.id,
+            mep = mepByMaster[info.id],
             onMenu = { menu = OpenMenu(info.id, it) },
             onDismissMenu = { menu = null },
             onOpen = { if (info.damaged) onHistory(info) else onOpen(info.id) },
@@ -776,6 +782,7 @@ private fun ProjectCard(
     thumbs: MutableMap<String, Thumb>,
     modifier: Modifier,
     menuOpen: Boolean,
+    mep: app.absentmotion.mep.MepProject? = null,
     onMenu: (Rect) -> Unit,
     onDismissMenu: () -> Unit,
     onOpen: () -> Unit,
@@ -801,10 +808,29 @@ private fun ProjectCard(
     ) {
         Thumbnail(info, version, thumbs, Modifier.padding(8.dp))
         Column(Modifier.padding(start = 104.dp, top = 16.dp, end = 52.dp, bottom = 12.dp)) {
-            Text(
-                info.title, color = Am.Navy, fontSize = 17.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    info.title, color = Am.Navy, fontSize = 17.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+                )
+                if (mep != null) {
+                    val isDraft = !mep.published
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isDraft) Color(0x2AF59E0B) else Am.Accent.copy(alpha = 0.16f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            if (isDraft) stringResource(R.string.mep_hub_draft_badge) else "MEP • ${mep.parts.size}p",
+                            color = if (isDraft) Color(0xFFF59E0B) else Am.Accent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(8.dp))
             if (info.damaged) Text(stringResource(R.string.damaged_restore_a_version), color = Am.Accent, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2)
             else facts(info).forEachIndexed { i, row ->

@@ -877,9 +877,11 @@ internal fun MepHostSetupBar(state: EditorState, modifier: Modifier = Modifier) 
     val mep = MepSession.projects[state.projectId] ?: return
     if (mep.published || state.inGroup) return
     val context = LocalContext.current
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     @Suppress("DEPRECATION")
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val repo = remember(state.store) { MepRepo(state.store) }
+    val nearCut = MepRepo.hasCutNear(mep, state.timeMs)
     Row(
         modifier
             .fillMaxWidth()
@@ -895,14 +897,30 @@ internal fun MepHostSetupBar(state: EditorState, modifier: Modifier = Modifier) 
             )
             val updated = repo.cutPartAt(mep.repoId, state.timeMs, total)
             state.edit { s -> s.withoutBookmarks().withBookmarks(updated.parts.map { it.startMs }) }
-            Toast.makeText(context, "${updated.parts.size} parts", Toast.LENGTH_SHORT).show()
+            if (state.settings.vibration) {
+                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+            }
         }
         SmallPill(stringResource(R.string.mep_hub_from_clips)) {
             val updated = repo.partsFromTimeline(mep.repoId, state.project)
             state.edit { s -> s.withoutBookmarks().withBookmarks(updated.parts.map { it.startMs }) }
             Toast.makeText(context, "${updated.parts.size} parts synced", Toast.LENGTH_SHORT).show()
         }
-        if (mep.parts.isNotEmpty()) {
+        if (nearCut) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(StatusRevision.copy(alpha = 0.22f))
+                    .clickable {
+                        val updated = repo.removeCutNear(mep.repoId, state.timeMs) ?: return@clickable
+                        state.edit { s -> s.withoutBookmarks().withBookmarks(updated.parts.map { it.startMs }) }
+                    }
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("× " + stringResource(R.string.mep_hub_remove_cut), color = StatusRevision, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+        } else if (mep.parts.isNotEmpty()) {
             SmallPill("Undo") {
                 val updated = repo.undoLastCut(mep.repoId)
                 state.edit { s -> s.withoutBookmarks().withBookmarks(updated.parts.map { it.startMs }) }

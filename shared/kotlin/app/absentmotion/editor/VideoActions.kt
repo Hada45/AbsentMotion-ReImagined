@@ -5,7 +5,8 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 fun EditorState.addVideo(media: MediaDeclaration) {
-    val layer = scene.videoLayer(media, frame) ?: return
+    val raw = scene.videoLayer(media, frame) ?: return
+    val layer = clampToActivePart(raw)
     edit { it.add(layer, listOf(media)) }
     selectedId = layer.id; panel = EditorPanel.Tools; addOpen = false
 }

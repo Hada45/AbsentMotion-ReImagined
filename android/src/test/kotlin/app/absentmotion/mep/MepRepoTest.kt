@@ -266,4 +266,21 @@ class MepRepoTest {
         assertTrue(published.published)
         assertEquals(3, published.parts.size)
     }
+
+    @Test
+    fun removeCutNearMergesAdjacentParts() {
+        val repo = MepRepo(temp.newFolder("mep-rmcut"))
+        val ranges = MepRepo.rangesFromDurationsSec(listOf(4, 5, 6))
+        val project = repo.createFromProject("p800", emptyScene(totalTime = 15_000), partRanges = ranges, published = false)
+        assertTrue(MepRepo.hasCutNear(project, 4_200))
+        assertFalse(MepRepo.hasCutNear(project, 6_500))
+
+        val merged = repo.removeCutNear(project.repoId, 4_200)
+        assertNotNull(merged)
+        assertEquals(2, merged!!.parts.size)
+        assertEquals(0 to 9_000, merged.parts[0].startMs to merged.parts[0].endMs)
+        assertEquals(9_000 to 15_000, merged.parts[1].startMs to merged.parts[1].endMs)
+        assertEquals("Part 1", merged.parts[0].label)
+        assertEquals("Part 2", merged.parts[1].label)
+    }
 }
