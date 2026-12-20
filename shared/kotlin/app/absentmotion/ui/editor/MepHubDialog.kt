@@ -54,6 +54,7 @@ import app.absentmotion.export.formatBytes
 import app.absentmotion.mep.MepChatMessage
 import app.absentmotion.mep.MepCommit
 import app.absentmotion.mep.MepNotification
+import app.absentmotion.mep.MepP2pSync
 import app.absentmotion.mep.MepPartSlot
 import app.absentmotion.mep.MepPartStatus
 import app.absentmotion.mep.MepPeerActivity
@@ -97,7 +98,15 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
     val repo = remember(state.store) { MepRepo(state.store) }
     var identity by remember { mutableStateOf(repo.localIdentity()) }
     var nameInput by remember { mutableStateOf(identity.displayName) }
-    var project by remember(state.projectId) { mutableStateOf(repo.findByMasterProject(state.projectId)) }
+    var projectState by remember(state.projectId) { mutableStateOf(repo.findByMasterProject(state.projectId)) }
+    val liveSessionProject = MepSession.projects[state.projectId]
+    val project = liveSessionProject ?: projectState
+    fun setProject(next: MepProject?) {
+        projectState = next
+        if (next != null) MepSession.bind(next)
+    }
+    var qrOpen by remember { mutableStateOf(false) }
+    val p2pConnected by MepP2pSync.connected.collectAsState()
     var activeTab by remember { mutableIntStateOf(0) }
     var commitTarget by remember { mutableStateOf<MepPartSlot?>(null) }
     var commitMessage by remember { mutableStateOf("") }
@@ -156,7 +165,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                         tmp.delete()
                     }
                 }
-                project = imported.first
+                setProject(imported.first)
                 Toast.makeText(context, "Imported ${imported.second.partId}", Toast.LENGTH_SHORT).show()
             } catch (e: MepSpecMismatchException) {
                 Toast.makeText(context, e.message ?: "MEP spec mismatch", Toast.LENGTH_LONG).show()
@@ -171,7 +180,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 
     if (durationTarget != null && project != null) {
         val target = durationTarget!!
-        val p = project!!
+        val p = project
         AppDialog(
             onDismissRequest = { durationTarget = null },
             onClose = { durationTarget = null },
@@ -205,7 +214,8 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
             confirmButton = {
                 DialogPill(stringResource(R.string.ok), primary = true, editor = true) {
                     val updated = repo.setPartDurationSec(p.repoId, target.id, durationSecInput)
-                    project = updated
+                    setProject(updated)
+                    MepP2pSync.broadcastManifest(updated)
                     val maxEnd = updated.parts.maxOfOrNull { it.endMs } ?: state.project.totalTime
                     state.edit { s ->
                         val resized = if (maxEnd > s.totalTime) app.absentmotion.model.Scene(s.node.with("totalTime", "$maxEnd")) else s
@@ -222,7 +232,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 
     if (commitTarget != null && project != null) {
         val target = commitTarget!!
-        val p = project!!
+        val p = project
         AppDialog(
             onDismissRequest = { commitTarget = null },
             onClose = { commitTarget = null },
@@ -256,7 +266,9 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     fontsDir = File(context.filesDir, "fonts"),
                                 )
                             }
-                            project = repo.load(p.repoId)
+                            val reloaded = repo.load(p.repoId)
+                            setProject(reloaded)
+                            if (reloaded != null) MepP2pSync.broadcastCommit(reloaded, commit)
                             Toast.makeText(context, "Committed ${target.label} (${commit.hash.take(6)})", Toast.LENGTH_SHORT).show()
                         } catch (t: Throwable) {
                             Toast.makeText(context, t.message ?: "Commit failed", Toast.LENGTH_LONG).show()
@@ -274,7 +286,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 
     if (commentsTarget != null && project != null) {
         val target = commentsTarget!!
-        val p = project!!
+        val p = project
         val partComments = p.notes.filter { it.partId == target.id }
         val pinMs = state.timeMs.coerceIn(target.startMs, target.endMs)
         AppDialog(
@@ -307,10 +319,14 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                         }
                                     },
                                     onToggleResolve = {
-                                        project = repo.resolveReviewNote(p.repoId, note.id, !note.resolved)
+                                        val updated = repo.resolveReviewNote(p.repoId, note.id, !note.resolved)
+                                        setProject(updated)
+                                        updated.notes.firstOrNull { it.id == note.id }?.let { MepP2pSync.broadcastComment(updated, "resolve", it) }
                                     },
                                     onDelete = {
-                                        project = repo.deleteReviewNote(p.repoId, note.id)
+                                        val updated = repo.deleteReviewNote(p.repoId, note.id)
+                                        setProject(updated)
+                                        MepP2pSync.broadcastComment(updated, "delete", note)
                                     },
                                 )
                             }
@@ -338,7 +354,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                         }
                         SmallPill(stringResource(R.string.mep_hub_send), accent = true) {
                             if (commentInput.isNotBlank()) {
-                                project = repo.addReviewNote(
+                                val updated = repo.addReviewNote(
                                     repoId = p.repoId,
                                     partId = target.id,
                                     timeMs = pinMs,
@@ -347,6 +363,8 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     text = commentInput,
                                     pinnedTime = commentPinTime,
                                 )
+                                setProject(updated)
+                                updated.notes.firstOrNull()?.let { MepP2pSync.broadcastComment(updated, "add", it) }
                                 commentInput = ""
                             }
                         }
@@ -361,7 +379,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 
     if (historyTarget != null && project != null) {
         val target = historyTarget!!
-        val p = project!!
+        val p = project
         val commits = remember(p, target.id) { repo.commitsForPart(p.repoId, target.id) }
         AppDialog(
             onDismissRequest = { historyTarget = null },
@@ -385,8 +403,10 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                 diffSummary = "+${diff.addedLayers} / -${diff.removedLayers} • ${diff.totalLayers} layers • ${formatBytes(diff.mediaBytes)}",
                                 isHead = c.hash == target.headCommit,
                                 onRollback = {
-                                    project = repo.rollbackPart(p.repoId, target.id, c.hash)
-                                    historyTarget = project?.part(target.id)
+                                    val updated = repo.rollbackPart(p.repoId, target.id, c.hash)
+                                    setProject(updated)
+                                    MepP2pSync.broadcastManifest(updated)
+                                    historyTarget = updated.part(target.id)
                                     Toast.makeText(context, "Restored ${c.hash.take(6)}", Toast.LENGTH_SHORT).show()
                                 },
                             )
@@ -396,6 +416,38 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
             },
             confirmButton = {
                 DialogPill(stringResource(R.string.action_close), primary = true, editor = true) { historyTarget = null }
+            },
+        )
+    }
+
+    if (qrOpen && project != null) {
+        val p = project
+        AppDialog(
+            onDismissRequest = { qrOpen = false },
+            onClose = { qrOpen = false },
+            title = { Text("Room QR • ${p.roomCode}") },
+            containerColor = Am.Field,
+            titleContentColor = Am.OnDark,
+            textContentColor = Am.OnDark,
+            text = {
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    MepQrCard(p.shareCode)
+                    Text(
+                        if (p.roomTicket.isNotEmpty()) "P2P Ticket ready (QUIC + Auto-Relay)" else "Local code only",
+                        color = if (p.roomTicket.isNotEmpty()) StatusApproved else Am.Caption,
+                        fontSize = 11.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                DialogPill("Copy Ticket", primary = true, editor = true) {
+                    clipboard.setText(AnnotatedString(p.shareCode))
+                    Toast.makeText(context, context.getString(R.string.mep_hub_room_copied), Toast.LENGTH_SHORT).show()
+                    qrOpen = false
+                }
+            },
+            dismissButton = {
+                DialogPill(stringResource(R.string.action_close), primary = false, editor = true) { qrOpen = false }
             },
         )
     }
@@ -414,7 +466,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                         Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(Am.PanelInset)
-                            .clickable { activeTab = 2; MepPresenceHub.markAllRead(project!!.repoId) }
+                            .clickable { activeTab = 2; MepPresenceHub.markAllRead(project.repoId) }
                             .padding(horizontal = 9.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -447,25 +499,46 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                             .clip(RoundedCornerShape(8.dp))
                             .background(Am.PanelInset)
                             .clickable {
-                                clipboard.setText(AnnotatedString(currentProject.roomCode))
+                                clipboard.setText(AnnotatedString(currentProject.shareCode))
                                 Toast.makeText(context, context.getString(R.string.mep_hub_room_copied), Toast.LENGTH_SHORT).show()
                             }
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text(
-                            currentProject.roomCode,
-                            color = Am.Accent,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            "${currentProject.spec.height}p ${currentProject.spec.fps}fps" + if (currentProject.spec.locked) " 🔒" else "",
-                            color = Am.Caption,
-                            fontSize = 11.sp,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (p2pConnected && currentProject.roomTicket.isNotEmpty()) StatusApproved else StatusOpen),
+                            )
+                            Text(
+                                currentProject.roomCode,
+                                color = Am.Accent,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "${currentProject.spec.height}p ${currentProject.spec.fps}fps" + if (currentProject.spec.locked) " 🔒" else "",
+                                color = Am.Caption,
+                                fontSize = 11.sp,
+                            )
+                            Text(
+                                "QR",
+                                color = Am.OnDark,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Am.Button)
+                                    .clickable { qrOpen = true }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
                     }
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -530,8 +603,12 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                         if (state.inGroup) state.leaveGroups()
                                         if (isFocused) {
                                             MepSession.focusPart(state.projectId, null)
+                                            MepP2pSync.broadcastPresenceNow(currentProject, identity, null)
                                         } else {
-                                            project = repo.claimPart(currentProject.repoId, part.id, identity.editorId, identity.displayName)
+                                            val claimed = repo.claimPart(currentProject.repoId, part.id, identity.editorId, identity.displayName)
+                                            setProject(claimed)
+                                            MepP2pSync.broadcastPartClaim(claimed, part.id, identity.editorId, identity.displayName)
+                                            MepP2pSync.broadcastPresenceNow(claimed, identity, part.id)
                                             MepSession.focusPart(state.projectId, part.id)
                                             state.playing = false
                                             state.frame = state.scene.frameAt(part.startMs)
@@ -552,7 +629,11 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     },
                                     onHistory = { historyTarget = part },
                                     onApprove = {
-                                        if (part.headCommit != null) project = repo.approvePart(currentProject.repoId, part.id)
+                                        if (part.headCommit != null) {
+                                            val updated = repo.approvePart(currentProject.repoId, part.id)
+                                            setProject(updated)
+                                            MepP2pSync.broadcastManifest(updated)
+                                        }
                                     },
                                     onExport = {
                                         if (part.headCommit == null) {
@@ -583,7 +664,9 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     onDelete = if (currentProject.parts.size > 1) {
                                         {
                                             if (focusedPartId == part.id) MepSession.focusPart(state.projectId, null)
-                                            project = repo.removePart(currentProject.repoId, part.id)
+                                            val updated = repo.removePart(currentProject.repoId, part.id)
+                                            setProject(updated)
+                                            MepP2pSync.broadcastManifest(updated)
                                         }
                                     } else null,
                                 )
@@ -599,7 +682,8 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                         .clickable(enabled = !busy) {
                                             val lastEnd = currentProject.parts.maxOfOrNull { it.endMs } ?: 0
                                             val updated = repo.addPart(currentProject.repoId, "Part ${currentProject.parts.size + 1}", lastEnd, lastEnd + 6000)
-                                            project = updated
+                                            setProject(updated)
+                                            MepP2pSync.broadcastManifest(updated)
                                             val maxEnd = updated.parts.maxOfOrNull { it.endMs } ?: state.project.totalTime
                                             state.edit { s ->
                                                 val resized = if (maxEnd > s.totalTime) app.absentmotion.model.Scene(s.node.with("totalTime", "$maxEnd")) else s
@@ -705,13 +789,15 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                 }
                                 SmallPill(stringResource(R.string.mep_hub_send), accent = true) {
                                     if (chatInput.isNotBlank()) {
-                                        project = repo.sendChatMessage(
+                                        val updated = repo.sendChatMessage(
                                             repoId = currentProject.repoId,
                                             authorId = identity.editorId,
                                             authorName = identity.displayName,
                                             text = chatInput,
                                             mentionPartId = if (chatTagPart) activePart?.id else null,
                                         )
+                                        setProject(updated)
+                                        updated.chat.lastOrNull()?.let { MepP2pSync.broadcastChat(updated, it) }
                                         chatInput = ""
                                         chatTagPart = false
                                     }
@@ -737,7 +823,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(Am.PanelInset)
                                     .clickable {
-                                        project = repo.setPublished(currentProject.repoId, false, state.project)
+                                        setProject(repo.setPublished(currentProject.repoId, false, state.project))
                                         MepSession.focusPart(state.projectId, null)
                                         onDismiss()
                                     }
@@ -764,7 +850,11 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                 }
                                 Switch(
                                     checked = currentProject.spec.locked,
-                                    onCheckedChange = { project = repo.setSpecLocked(currentProject.repoId, it) },
+                                    onCheckedChange = {
+                                        val updated = repo.setSpecLocked(currentProject.repoId, it)
+                                        setProject(updated)
+                                        MepP2pSync.broadcastManifest(updated)
+                                    },
                                     colors = SwitchDefaults.colors(checkedThumbColor = Am.OnAccent, checkedTrackColor = Am.Accent),
                                 )
                             }
@@ -796,7 +886,11 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                     identity = repo.setDisplayName(nameInput)
                     val created = repo.createFromProject(state.projectId, state.project, hostName = identity.displayName)
                     state.edit { it.withBookmarks(created.parts.map { p -> p.startMs }) }
-                    project = created
+                    setProject(created)
+                    scope.launch {
+                        val hosted = MepP2pSync.hostPublishRoom(repo, created)
+                        setProject(hosted)
+                    }
                 }
             } else {
                 DialogPill(stringResource(R.string.action_close), primary = true, editor = true) { onDismiss() }
@@ -1093,11 +1187,13 @@ internal fun MepHostSetupBar(state: EditorState, modifier: Modifier = Modifier) 
     val mep = MepSession.projects[state.projectId] ?: return
     if (mep.published || state.inGroup) return
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     @Suppress("DEPRECATION")
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val repo = remember(state.store) { MepRepo(state.store) }
     val nearCut = MepRepo.hasCutNear(mep, state.timeMs)
+    var publishing by remember { mutableStateOf(false) }
     Row(
         modifier
             .fillMaxWidth()
@@ -1147,22 +1243,72 @@ internal fun MepHostSetupBar(state: EditorState, modifier: Modifier = Modifier) 
             Modifier
                 .clip(RoundedCornerShape(7.dp))
                 .background(StatusApproved)
-                .clickable {
-                    val published = repo.setPublished(mep.repoId, true, state.project)
-                    state.edit { s -> s.withoutBookmarks().withBookmarks(published.parts.map { it.startMs }) }
-                    clipboard.setText(AnnotatedString(published.roomCode))
-                    Toast.makeText(context, "Published • ${published.roomCode} copied", Toast.LENGTH_LONG).show()
+                .clickable(enabled = !publishing) {
+                    publishing = true
+                    scope.launch {
+                        try {
+                            val published = withContext(Dispatchers.IO) {
+                                val base = repo.setPublished(mep.repoId, true, state.project)
+                                MepP2pSync.hostPublishRoom(repo, base)
+                            }
+                            state.edit { s -> s.withoutBookmarks().withBookmarks(published.parts.map { it.startMs }) }
+                            clipboard.setText(AnnotatedString(published.shareCode))
+                            val label = if (published.roomTicket.isNotEmpty()) "P2P Ticket copied" else "${published.roomCode} copied"
+                            Toast.makeText(context, "Published • $label", Toast.LENGTH_LONG).show()
+                        } finally {
+                            publishing = false
+                        }
+                    }
                 }
                 .padding(horizontal = 10.dp, vertical = 5.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                "${stringResource(R.string.mep_hub_publish_room)} (${mep.parts.size})",
+                if (publishing) "Starting P2P…" else "${stringResource(R.string.mep_hub_publish_room)} (${mep.parts.size})",
                 color = Color.Black,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+@Composable
+private fun MepQrCard(content: String) {
+    val matrix = remember(content) {
+        runCatching {
+            com.google.zxing.qrcode.QRCodeWriter().encode(content, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0)
+        }.getOrNull()
+    }
+    Box(
+        Modifier
+            .size(210.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White)
+            .padding(12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (matrix != null) {
+            androidx.compose.foundation.Canvas(Modifier.size(186.dp)) {
+                val cols = matrix.width
+                val rows = matrix.height
+                val cellW = size.width / cols
+                val cellH = size.height / rows
+                for (y in 0 until rows) {
+                    for (x in 0 until cols) {
+                        if (matrix[x, y]) {
+                            drawRect(
+                                Color.Black,
+                                androidx.compose.ui.geometry.Offset(x * cellW, y * cellH),
+                                androidx.compose.ui.geometry.Size(cellW + 0.5f, cellH + 0.5f),
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Text(content.take(24), color = Color.Black, fontSize = 11.sp)
         }
     }
 }

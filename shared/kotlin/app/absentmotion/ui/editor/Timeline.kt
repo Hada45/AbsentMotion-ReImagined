@@ -349,8 +349,12 @@ fun Timeline(state: EditorState, modifier: Modifier = Modifier) {
 
     LoadWaveforms(state.scene)
     LaunchedEffect(state.projectId) {
+        val repo = app.absentmotion.mep.MepRepo(state.store)
         val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            app.absentmotion.mep.MepRepo(state.store).findByMasterProject(state.projectId)
+            repo.findByMasterProject(state.projectId)
+        }
+        if (loaded != null && loaded.published) {
+            app.absentmotion.mep.MepP2pSync.resumeRoomAsync(repo, loaded)
         }
         val activePart = loaded?.let { app.absentmotion.mep.MepSession.activePart(state.projectId) }
         if (activePart != null && state.frame == 0 && activePart.startMs > 0) {

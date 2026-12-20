@@ -253,6 +253,9 @@ data class MepProject(
     val masterProjectId: String,
     val title: String,
     val roomCode: String,
+    val roomSecret: String = "",
+    val roomTicket: String = "",
+    val hostAddrJson: String = "",
     val hostId: String,
     val hostName: String,
     val spec: MepSpec,
@@ -265,12 +268,17 @@ data class MepProject(
 ) {
     fun part(partId: String): MepPartSlot? = parts.firstOrNull { it.id == partId }
 
+    val shareCode: String get() = roomTicket.ifBlank { roomCode }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("version", MEP_FORMAT_VERSION)
         put("repoId", repoId)
         put("masterProjectId", masterProjectId)
         put("title", title)
         put("roomCode", roomCode)
+        if (roomSecret.isNotEmpty()) put("roomSecret", roomSecret)
+        if (roomTicket.isNotEmpty()) put("roomTicket", roomTicket)
+        if (hostAddrJson.isNotEmpty()) put("hostAddrJson", hostAddrJson)
         put("hostId", hostId)
         put("hostName", hostName)
         put("spec", spec.toJson())
@@ -298,6 +306,9 @@ data class MepProject(
                 masterProjectId = o.getString("masterProjectId"),
                 title = o.optString("title", "MEP"),
                 roomCode = o.optString("roomCode", ""),
+                roomSecret = o.optString("roomSecret", ""),
+                roomTicket = o.optString("roomTicket", ""),
+                hostAddrJson = o.optString("hostAddrJson", ""),
                 hostId = o.optString("hostId", ""),
                 hostName = o.optString("hostName", "Host"),
                 spec = MepSpec.fromJson(o.getJSONObject("spec")),

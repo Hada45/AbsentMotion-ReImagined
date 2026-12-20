@@ -61,11 +61,18 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         return load(repoId)?.also(MepSession::bind)
     }
 
+    internal val baseDir: File get() = rootDir
+
+    fun repoFolder(repoId: String): File = repoDir(repoId)
+
     @Synchronized
     fun findByRoomCode(roomCode: String): MepProject? {
-        val normalized = normalizeRoomCode(roomCode)
-        if (normalized.isEmpty()) return null
-        return listProjects().firstOrNull { normalizeRoomCode(it.roomCode) == normalized }?.also(MepSession::bind)
+        val raw = roomCode.trim()
+        if (raw.isEmpty()) return null
+        val normalized = normalizeRoomCode(raw)
+        return listProjects().firstOrNull {
+            it.roomTicket == raw || normalizeRoomCode(it.roomCode) == normalized
+        }?.also(MepSession::bind)
     }
 
     @Synchronized
@@ -73,7 +80,13 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         if (!safeId(repoId)) return null
         val file = manifestFile(repoId)
         if (!file.isFile) return null
-        return runCatching { MepProject.fromJson(JSONObject(file.readText(Charsets.UTF_8))) }.getOrNull()
+        val parsed = runCatching { MepProject.fromJson(JSONObject(file.readText(Charsets.UTF_8))) }.getOrNull() ?: return null
+        if (parsed.roomSecret.isEmpty()) {
+            val fixed = parsed.copy(roomSecret = generateRoomSecret())
+            saveProject(fixed)
+            return fixed
+        }
+        return parsed
     }
 
     @Synchronized
@@ -127,6 +140,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             masterProjectId = masterProjectId,
             title = scene.title.ifBlank { "MEP Project" },
             roomCode = customRoomCode?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: generateRoomCode(),
+            roomSecret = generateRoomSecret(),
             hostId = id.editorId,
             hostName = id.displayName,
             spec = spec,
@@ -295,8 +309,16 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
     fun setPublished(repoId: String, published: Boolean, scene: Scene? = null): MepProject {
         val current = requireProject(repoId)
         val ts = now()
-        val audioName = scene?.layers?.firstOrNull { it.kind == "audio" }?.label?.takeIf { it.isNotBlank() }
-            ?: current.spec.masterAudioName
+        val audioLayer = scene?.layers?.firstOrNull { it.kind == "audio" }
+        val audioName = audioLayer?.label?.takeIf { it.isNotBlank() } ?: current.spec.masterAudioName
+        var audioHash = current.spec.masterAudioHash
+        if (published && audioLayer != null) {
+            val uri = audioLayer.node["src"] ?: audioLayer.node.mediaUris().firstOrNull()
+            val file = uri?.let(::defaultResolveUriFile)?.takeIf { it.isFile }
+            if (file != null) {
+                audioHash = blobStore(repoId).putFile(file).first
+            }
+        }
         val finalParts = if (published && current.parts.isEmpty()) {
             val total = maxOf(
                 scene?.totalTime ?: 0,
@@ -307,7 +329,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         } else current.parts
         val updated = current.copy(
             parts = finalParts,
-            spec = current.spec.copy(masterAudioName = audioName),
+            spec = current.spec.copy(masterAudioName = audioName, masterAudioHash = audioHash),
             published = published,
             updatedAt = ts,
         )
@@ -320,6 +342,134 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
                 now = ts,
             )
         }
+        return updated
+    }
+
+    @Synchronized
+    fun updateP2pTicket(repoId: String, ticket: String, hostAddrJson: String = ""): MepProject {
+        val current = requireProject(repoId)
+        val updated = current.copy(
+            roomTicket = ticket,
+            hostAddrJson = hostAddrJson.ifEmpty { current.hostAddrJson },
+            updatedAt = now(),
+        )
+        saveProject(updated)
+        return updated
+    }
+
+    @Synchronized
+    fun saveJoinedRemoteProject(
+        remoteManifest: MepProject,
+        localMasterProjectId: String,
+        roomSecret: String,
+        roomTicket: String,
+        hostAddrJson: String,
+    ): MepProject {
+        val stored = remoteManifest.copy(
+            masterProjectId = localMasterProjectId,
+            roomSecret = roomSecret.ifEmpty { remoteManifest.roomSecret },
+            roomTicket = roomTicket,
+            hostAddrJson = hostAddrJson,
+            published = true,
+            updatedAt = now(),
+        )
+        saveProject(stored)
+        val idx = readIndex()
+        idx.put(localMasterProjectId, stored.repoId)
+        writeAtomically(indexFile, idx.toString(2))
+        return stored
+    }
+
+    @Synchronized
+    fun applyRemoteChat(repoId: String, msg: MepChatMessage): MepProject? {
+        val current = load(repoId) ?: return null
+        if (current.chat.any { it.id == msg.id }) return current
+        val updated = current.copy(chat = (current.chat + msg).sortedBy { it.createdAt }.takeLast(200), updatedAt = now())
+        saveProject(updated)
+        MepPresenceHub.pushNotification(repoId, "${msg.authorName} (Chat)", msg.text, partId = msg.mentionPartId, now = msg.createdAt)
+        return updated
+    }
+
+    @Synchronized
+    fun applyRemoteComment(repoId: String, action: String, note: MepReviewNote): MepProject? {
+        val current = load(repoId) ?: return null
+        val nextNotes = when (action) {
+            "delete" -> current.notes.filterNot { it.id == note.id }
+            "resolve" -> current.notes.map { if (it.id == note.id) it.copy(resolved = note.resolved) else it }
+            else -> if (current.notes.any { it.id == note.id }) current.notes else listOf(note) + current.notes
+        }
+        val updated = current.copy(notes = nextNotes, updatedAt = now())
+        saveProject(updated)
+        if (action == "add") {
+            val label = current.part(note.partId)?.label ?: note.partId
+            MepPresenceHub.pushNotification(repoId, "${note.authorName} commented on $label", note.text, partId = note.partId, now = note.createdAt)
+        }
+        return updated
+    }
+
+    @Synchronized
+    fun applyRemotePartClaim(repoId: String, partId: String, editorId: String, editorName: String): MepProject? {
+        val current = load(repoId) ?: return null
+        val ts = now()
+        val updated = current.copy(
+            parts = current.parts.map {
+                if (it.id != partId) it
+                else it.copy(
+                    assigneeId = editorId,
+                    assigneeName = editorName,
+                    status = if (it.status == MepPartStatus.Open) MepPartStatus.Claimed else it.status,
+                    updatedAt = ts,
+                )
+            },
+            updatedAt = ts,
+        )
+        saveProject(updated)
+        val label = current.part(partId)?.label ?: partId
+        MepPresenceHub.pushNotification(repoId, "$editorName joined $label", "Claimed over P2P", partId = partId, now = ts)
+        return updated
+    }
+
+    @Synchronized
+    fun recordRemoteCommit(repoId: String, commit: MepCommit): MepProject? {
+        val current = load(repoId) ?: return null
+        writeCommit(repoId, commit)
+        writeRef(repoId, commit.partId, commit.hash)
+        val ts = now()
+        val updated = current.copy(
+            parts = current.parts.map {
+                if (it.id != commit.partId) it
+                else it.copy(
+                    assigneeId = it.assigneeId ?: commit.authorId,
+                    assigneeName = it.assigneeName ?: commit.authorName,
+                    status = if (it.status == MepPartStatus.Approved) MepPartStatus.Approved else MepPartStatus.Submitted,
+                    headCommit = commit.hash,
+                    revisionCount = maxOf(it.revisionCount + 1, 1),
+                    updatedAt = ts,
+                )
+            },
+            updatedAt = ts,
+        )
+        saveProject(updated)
+        val label = current.part(commit.partId)?.label ?: commit.partId
+        MepPresenceHub.pushNotification(repoId, "${commit.authorName} pushed $label", "\"${commit.message}\"", partId = commit.partId, now = ts)
+        return updated
+    }
+
+    @Synchronized
+    fun mergeRemoteManifest(repoId: String, incoming: MepProject): MepProject? {
+        val current = load(repoId) ?: return null
+        val mergedNotes = (current.notes + incoming.notes).distinctBy { it.id }.sortedByDescending { it.createdAt }
+        val mergedChat = (current.chat + incoming.chat).distinctBy { it.id }.sortedBy { it.createdAt }.takeLast(200)
+        val updated = current.copy(
+            title = incoming.title,
+            spec = incoming.spec,
+            parts = incoming.parts,
+            notes = mergedNotes,
+            chat = mergedChat,
+            published = incoming.published,
+            updatedAt = now(),
+        )
+        saveProject(updated)
         return updated
     }
 
@@ -1207,6 +1357,12 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         fun generateRoomCode(): String {
             fun block() = buildString(4) { repeat(4) { append(RoomAlphabet[RandomGen.nextInt(RoomAlphabet.length)]) } }
             return "AM-MEP-${block()}-${block()}"
+        }
+
+        fun generateRoomSecret(): String {
+            val bytes = ByteArray(16)
+            RandomGen.nextBytes(bytes)
+            return bytes.joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 0xFF) }
         }
 
         fun normalizeRoomCode(raw: String): String =

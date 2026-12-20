@@ -169,8 +169,10 @@ internal class Form(saved: NewProjectChoice, val titles: List<String>, val names
     var collabJoin by mutableStateOf(false)
     var editorName by mutableStateOf("Host")
     var joinRoomCode by mutableStateOf("")
-    var joinCheckedRoom by mutableStateOf<app.absentmotion.mep.MepProject?>(null)
-    var joinNotFound by mutableStateOf(false)
+    var joinCheckedPreview by mutableStateOf<app.absentmotion.mep.RemoteRoomPreview?>(null)
+    val joinCheckedRoom: app.absentmotion.mep.MepProject? get() = joinCheckedPreview?.project
+    var joinSearching by mutableStateOf(false)
+    var joinError by mutableStateOf<String?>(null)
     var joinSelectedPartId by mutableStateOf<String?>(null)
     var name by mutableStateOf(names.of(initialElement, titles))
     var aspect by mutableStateOf(saved.aspect)
@@ -334,21 +336,27 @@ fun NewProjectSheet(
     var creating by remember { mutableStateOf(false) }
     val card = app.absentmotion.ui.editor.LocalTablet.current
     val create: () -> Unit = create@{
-        if (creating) return@create
-        if (form.collab && form.collabJoin && form.joinCheckedRoom == null) {
-            val code = app.absentmotion.mep.MepRepo.normalizeRoomCode(form.joinRoomCode)
-            if (code.isEmpty()) {
+        if (creating || form.joinSearching) return@create
+        if (form.collab && form.collabJoin && form.joinCheckedPreview == null) {
+            val rawInput = form.joinRoomCode.trim()
+            if (rawInput.isEmpty()) {
                 Toast.makeText(context, "Enter Room Code", Toast.LENGTH_SHORT).show()
                 return@create
             }
-            val found = repo.findByRoomCode(code)
-            if (found == null) {
-                form.joinNotFound = true
-            } else {
-                form.joinNotFound = false
-                form.joinCheckedRoom = found
-                form.joinSelectedPartId = found.parts.firstOrNull { it.status == app.absentmotion.mep.MepPartStatus.Open }?.id
-                    ?: found.parts.firstOrNull()?.id
+            form.joinSearching = true
+            form.joinError = null
+            scope.launch {
+                val res = app.absentmotion.mep.MepP2pSync.lookupRemoteRoom(repo, rawInput)
+                form.joinSearching = false
+                res.onSuccess { preview ->
+                    form.joinCheckedPreview = preview
+                    form.joinError = null
+                    form.joinSelectedPartId = preview.project.parts
+                        .firstOrNull { it.status == app.absentmotion.mep.MepPartStatus.Open }?.id
+                        ?: preview.project.parts.firstOrNull()?.id
+                }.onFailure { err ->
+                    form.joinError = err.message ?: context.getString(R.string.mep_hub_room_not_found)
+                }
             }
             return@create
         }
@@ -360,12 +368,9 @@ fun NewProjectSheet(
                     if (!form.collab) {
                         store.create(form.scene())
                     } else if (form.collabJoin) {
-                        val room = form.joinCheckedRoom ?: error("Room not selected")
-                        val partId = form.joinSelectedPartId ?: room.parts.firstOrNull()?.id ?: error("No part available")
-                        val idInfo = repo.setDisplayName(form.editorName)
-                        repo.claimPart(room.repoId, partId, idInfo.editorId, idInfo.displayName)
-                        app.absentmotion.mep.MepSession.focusPart(room.masterProjectId, partId)
-                        room.masterProjectId
+                        val preview = form.joinCheckedPreview ?: error("Room not selected")
+                        val partId = form.joinSelectedPartId ?: preview.project.parts.firstOrNull()?.id ?: error("No part available")
+                        app.absentmotion.mep.MepP2pSync.joinRemoteRoom(repo, store, preview, partId, form.editorName)
                     } else {
                         val idInfo = repo.setDisplayName(form.editorName)
                         val scene = form.scene()
@@ -432,6 +437,7 @@ private fun SheetBody(form: Form, settings: AppSettings, repo: app.absentmotion.
         else ProjectFields(form, settings, repo, card)
         Spacer(Modifier.height(12.dp))
         val ctaLabel = when {
+            form.collab && form.collabJoin && form.joinSearching -> "CONNECTING P2P…"
             form.collab && form.collabJoin && form.joinCheckedRoom == null -> stringResource(R.string.mep_hub_find_room)
             form.collab && form.collabJoin -> {
                 val chosen = form.joinCheckedRoom?.parts?.firstOrNull { it.id == form.joinSelectedPartId }
@@ -636,7 +642,7 @@ private fun CollabJoinFields(form: Form) {
                         if (form.joinRoomCode.isEmpty()) Text("AM-MEP-XXXX-XXXX", color = DimText, fontSize = 14.sp)
                         BasicTextField(
                             value = form.joinRoomCode,
-                            onValueChange = { form.joinRoomCode = it.uppercase(); form.joinNotFound = false },
+                            onValueChange = { form.joinRoomCode = it; form.joinError = null },
                             singleLine = true,
                             textStyle = TextStyle(color = Ink, fontSize = 14.sp).withUiFont(),
                             cursorBrush = SolidColor(Am.Navy),
@@ -650,8 +656,8 @@ private fun CollabJoinFields(form: Form) {
                             .clickable {
                                 val pasted = clipboard.getText()?.text?.trim().orEmpty()
                                 if (pasted.isNotEmpty()) {
-                                    form.joinRoomCode = pasted.uppercase()
-                                    form.joinNotFound = false
+                                    form.joinRoomCode = pasted
+                                    form.joinError = null
                                 }
                             }
                             .padding(horizontal = 9.dp, vertical = 5.dp),
@@ -666,11 +672,11 @@ private fun CollabJoinFields(form: Form) {
                 onValueChange = { form.editorName = it },
                 placeholder = "Editor",
             )
-            if (form.joinNotFound) {
+            form.joinError?.let { err ->
                 Box(
                     Modifier.padding(horizontal = 32.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0x28EF4444)).padding(10.dp),
                 ) {
-                    Text(stringResource(R.string.mep_hub_room_not_found), color = Color(0xFFFCA5A5), fontSize = 11.sp, lineHeight = 15.sp)
+                    Text(err, color = Color(0xFFFCA5A5), fontSize = 11.sp, lineHeight = 15.sp)
                 }
             }
         } else {
@@ -682,7 +688,7 @@ private fun CollabJoinFields(form: Form) {
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clickable {
-                            form.joinCheckedRoom = null
+                            form.joinCheckedPreview = null
                             form.joinSelectedPartId = null
                         },
                     )
