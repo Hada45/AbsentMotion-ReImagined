@@ -3,7 +3,6 @@ package app.absentmotion.ui.editor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +19,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -42,6 +43,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,6 +61,7 @@ import app.absentmotion.mep.MepPresenceHub
 import app.absentmotion.mep.MepProject
 import app.absentmotion.mep.MepRepo
 import app.absentmotion.mep.MepReviewNote
+import app.absentmotion.mep.MepSession
 import app.absentmotion.mep.MepSpecMismatchException
 import app.absentmotion.platform.LocalContext
 import app.absentmotion.platform.Toast
@@ -98,11 +101,14 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
     var commitTarget by remember { mutableStateOf<MepPartSlot?>(null) }
     var commitMessage by remember { mutableStateOf("") }
     var historyTarget by remember { mutableStateOf<MepPartSlot?>(null) }
+    var durationTarget by remember { mutableStateOf<MepPartSlot?>(null) }
+    var durationSecInput by remember { mutableIntStateOf(6) }
     var noteInput by remember { mutableStateOf("") }
     var importTargetPartId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
     val activeRepoId = project?.repoId
+    val focusedPartId = MepSession.focusedPartIds[state.projectId]
     val peers by remember(activeRepoId) {
         if (activeRepoId != null) MepPresenceHub.peersFlow(activeRepoId)
         else kotlinx.coroutines.flow.MutableStateFlow(emptyList())
@@ -112,7 +118,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
         else kotlinx.coroutines.flow.MutableStateFlow(emptyList())
     }.collectAsState()
 
-    LaunchedEffect(activeRepoId, identity) {
+    LaunchedEffect(activeRepoId, identity, focusedPartId) {
         val p = project ?: return@LaunchedEffect
         MepPresenceHub.updatePeer(
             p.repoId,
@@ -120,7 +126,8 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                 peerId = identity.editorId,
                 displayName = identity.displayName,
                 isHost = identity.editorId == p.hostId,
-                activity = MepPeerActivity.Online,
+                activity = if (focusedPartId != null) MepPeerActivity.Editing else MepPeerActivity.Online,
+                activePartId = focusedPartId,
                 lastSeenMs = System.currentTimeMillis(),
             ),
             notifyOnline = false,
@@ -145,7 +152,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                     }
                 }
                 project = imported.first
-                Toast.makeText(context, "Imported ${imported.second.partId} (${imported.second.message})", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Imported ${imported.second.partId}", Toast.LENGTH_SHORT).show()
             } catch (e: MepSpecMismatchException) {
                 Toast.makeText(context, e.message ?: "MEP spec mismatch", Toast.LENGTH_LONG).show()
             } catch (t: Throwable) {
@@ -157,28 +164,71 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
         }
     }
 
+    if (durationTarget != null && project != null) {
+        val target = durationTarget!!
+        val p = project!!
+        AppDialog(
+            onDismissRequest = { durationTarget = null },
+            onClose = { durationTarget = null },
+            title = { Text("${stringResource(R.string.mep_hub_set_duration)} • ${target.label}") },
+            containerColor = Am.Field,
+            titleContentColor = Am.OnDark,
+            textContentColor = Am.OnDark,
+            text = {
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StepPill("−5s") { durationSecInput = (durationSecInput - 5).coerceAtLeast(1) }
+                    Spacer(Modifier.width(8.dp))
+                    StepPill("−1s") { durationSecInput = (durationSecInput - 1).coerceAtLeast(1) }
+                    Spacer(Modifier.width(14.dp))
+                    Text(
+                        "${durationSecInput}s",
+                        color = Am.OnDark,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.width(14.dp))
+                    StepPill("+1s") { durationSecInput = (durationSecInput + 1).coerceAtMost(300) }
+                    Spacer(Modifier.width(8.dp))
+                    StepPill("+5s") { durationSecInput = (durationSecInput + 5).coerceAtMost(300) }
+                }
+            },
+            confirmButton = {
+                DialogPill(stringResource(R.string.ok), primary = true, editor = true) {
+                    val updated = repo.setPartDurationSec(p.repoId, target.id, durationSecInput)
+                    project = updated
+                    val maxEnd = updated.parts.maxOfOrNull { it.endMs } ?: state.project.totalTime
+                    state.edit { s ->
+                        val resized = if (maxEnd > s.totalTime) app.absentmotion.model.Scene(s.node.with("totalTime", "$maxEnd")) else s
+                        resized.withoutBookmarks().withBookmarks(updated.parts.map { it.startMs })
+                    }
+                    durationTarget = null
+                }
+            },
+            dismissButton = {
+                DialogPill(stringResource(R.string.cancel), primary = false, editor = true) { durationTarget = null }
+            },
+        )
+    }
+
     if (commitTarget != null && project != null) {
         val target = commitTarget!!
         val p = project!!
         AppDialog(
             onDismissRequest = { commitTarget = null },
             onClose = { commitTarget = null },
-            title = { Text("${stringResource(R.string.mep_hub_commit_title)} • ${target.label}") },
+            title = { Text("${stringResource(R.string.mep_hub_commit)} • ${target.label}") },
             containerColor = Am.Field,
             titleContentColor = Am.OnDark,
             textContentColor = Am.OnDark,
             text = {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "${MepRepo.formatTimeRange(target.startMs, target.endMs)} • rev #${target.revisionCount + 1}",
-                        color = Am.Caption,
-                        fontSize = 12.sp,
-                    )
-                    MepTextInput(
-                        value = commitMessage,
-                        onValueChange = { commitMessage = it },
-                        placeholder = stringResource(R.string.mep_hub_commit_hint),
-                    )
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${MepRepo.formatTimeRange(target.startMs, target.endMs)} • rev #${target.revisionCount + 1}", color = Am.Caption, fontSize = 12.sp)
+                    MepTextInput(commitMessage, { commitMessage = it }, stringResource(R.string.mep_hub_commit_hint))
                 }
             },
             confirmButton = {
@@ -189,8 +239,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                     scope.launch {
                         busy = true
                         try {
-                            val masterScene = state.project
-                            val partScene = repo.extractPartScene(masterScene, target, p.spec)
+                            val partScene = repo.extractPartScene(state.project, target, p.spec)
                             val commit = withContext(Dispatchers.IO) {
                                 repo.commitPart(
                                     repoId = p.repoId,
@@ -203,7 +252,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                 )
                             }
                             project = repo.load(p.repoId)
-                            Toast.makeText(context, "Committed ${target.label} (${commit.hash.take(8)})", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Committed ${target.label} (${commit.hash.take(6)})", Toast.LENGTH_SHORT).show()
                         } catch (t: Throwable) {
                             Toast.makeText(context, t.message ?: "Commit failed", Toast.LENGTH_LONG).show()
                         } finally {
@@ -231,23 +280,22 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
             textContentColor = Am.OnDark,
             text = {
                 Column(
-                    Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                    Modifier.fillMaxWidth().heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (commits.isEmpty()) {
-                        Text("No commits recorded for this part yet.", color = Am.Caption, fontSize = 13.sp)
+                        Text("No commits yet.", color = Am.Caption, fontSize = 13.sp)
                     } else {
                         commits.forEach { c ->
                             val diff = remember(c.hash) { repo.diffCommit(p.repoId, c) }
-                            val isHead = c.hash == target.headCommit
                             CommitCard(
                                 commit = c,
                                 diffSummary = "+${diff.addedLayers} / -${diff.removedLayers} • ${diff.totalLayers} layers • ${formatBytes(diff.mediaBytes)}",
-                                isHead = isHead,
+                                isHead = c.hash == target.headCommit,
                                 onRollback = {
                                     project = repo.rollbackPart(p.repoId, target.id, c.hash)
                                     historyTarget = project?.part(target.id)
-                                    Toast.makeText(context, "Rolled back ${target.label} to ${c.hash.take(8)}", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Restored ${c.hash.take(6)}", Toast.LENGTH_SHORT).show()
                                 },
                             )
                         }
@@ -260,7 +308,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
         )
     }
 
-    val onlineCount = peers.count { it.activity != MepPeerActivity.Offline }
+    val onlineCount = peers.count { it.activity != MepPeerActivity.Offline }.coerceAtLeast(if (project != null) 1 else 0)
     val unreadCount = notifications.count { it.unread }
 
     AppDialog(
@@ -275,18 +323,14 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                             .clip(RoundedCornerShape(999.dp))
                             .background(Am.PanelInset)
                             .clickable { activeTab = 1; MepPresenceHub.markAllRead(project!!.repoId) }
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Box(Modifier.size(8.dp).clip(CircleShape).background(StatusApproved))
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(StatusApproved))
                         Text("$onlineCount online", color = Am.OnDark, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                         if (unreadCount > 0) {
-                            Box(
-                                Modifier.clip(CircleShape).background(Am.Accent).padding(horizontal = 5.dp, vertical = 1.dp),
-                            ) {
-                                Text("$unreadCount", color = Am.OnAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            }
+                            Box(Modifier.size(6.dp).clip(CircleShape).background(Am.Accent))
                         }
                     }
                 }
@@ -298,303 +342,293 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
         text = {
             val currentProject = project
             if (currentProject == null) {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(stringResource(R.string.mep_hub_setup_desc), color = Am.Caption, fontSize = 12.sp, lineHeight = 17.sp)
-                    Box(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Am.PanelInset).padding(12.dp),
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Locked Project Specs", color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "${state.project.width}×${state.project.height} • ${state.project.fps} fps • ${MepRepo.formatTimeMs(state.project.totalTime.coerceAtLeast(16_000))}",
-                                color = Am.Accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            val bmCount = state.project.bookmarks.size
-                            Text(
-                                if (bmCount > 0) "Auto-split parts from $bmCount timeline bookmark(s)" else "Auto-split into 4 equal Part slots (editable anytime)",
-                                color = Am.Caption,
-                                fontSize = 11.sp,
-                            )
-                        }
-                    }
-                    Text(stringResource(R.string.mep_hub_display_name), color = Am.Caption, fontSize = 12.sp)
-                    MepTextInput(value = nameInput, onValueChange = { nameInput = it }, placeholder = "Host / Editor name")
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(stringResource(R.string.mep_hub_setup_desc), color = Am.Caption, fontSize = 12.sp, lineHeight = 16.sp)
+                    MepTextInput(nameInput, { nameInput = it }, stringResource(R.string.mep_hub_display_name))
                 }
             } else {
+                val activePart = focusedPartId?.let { currentProject.part(it) }
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Am.PanelInset)
+                            .clickable {
+                                clipboard.setText(AnnotatedString(currentProject.roomCode))
+                                Toast.makeText(context, context.getString(R.string.mep_hub_room_copied), Toast.LENGTH_SHORT).show()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(
-                            Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Am.PanelInset)
-                                .clickable {
-                                    clipboard.setText(AnnotatedString(currentProject.roomCode))
-                                    Toast.makeText(context, context.getString(R.string.mep_hub_room_copied), Toast.LENGTH_SHORT).show()
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                currentProject.roomCode,
-                                color = Am.Accent,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text("COPY", color = Am.Caption, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        Box(
-                            Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (currentProject.spec.locked) Am.PanelInset else Am.Button)
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                "${currentProject.spec.width}×${currentProject.spec.height} ${currentProject.spec.fps}p" + if (currentProject.spec.locked) " 🔒" else "",
-                                color = Am.OnDark,
-                                fontSize = 11.sp,
-                            )
-                        }
+                        Text(
+                            currentProject.roomCode,
+                            color = Am.Accent,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "${currentProject.spec.height}p ${currentProject.spec.fps}fps" + if (currentProject.spec.locked) " 🔒" else "",
+                            color = Am.Caption,
+                            fontSize = 11.sp,
+                        )
                     }
 
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        MepTabPill(stringResource(R.string.mep_hub_tab_parts) + " (${currentProject.parts.size})", activeTab == 0, Modifier.weight(1f)) { activeTab = 0 }
+                        MepTabPill("${stringResource(R.string.mep_hub_tab_parts)} (${currentProject.parts.size})", activeTab == 0, Modifier.weight(1f)) { activeTab = 0 }
                         MepTabPill(
-                            stringResource(R.string.mep_hub_tab_online) + if (unreadCount > 0) " ($unreadCount)" else " ($onlineCount)",
+                            stringResource(R.string.mep_hub_tab_room) + if (unreadCount > 0) " • $unreadCount" else "",
                             activeTab == 1,
                             Modifier.weight(1f),
                         ) {
                             activeTab = 1
                             MepPresenceHub.markAllRead(currentProject.repoId)
                         }
-                        MepTabPill(stringResource(R.string.mep_hub_tab_notes), activeTab == 2, Modifier.weight(1f)) { activeTab = 2 }
                     }
 
                     Column(
-                        Modifier.fillMaxWidth().heightIn(max = 390.dp).verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        when (activeTab) {
-                            0 -> {
+                        if (activeTab == 0) {
+                            if (activePart != null) {
                                 Row(
-                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Am.Accent.copy(alpha = 0.14f))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    SmallActionPill(stringResource(R.string.mep_hub_split_playhead)) {
-                                        project = repo.splitPartAt(currentProject.repoId, state.timeMs)
-                                    }
-                                    SmallActionPill(stringResource(R.string.mep_hub_add_part)) {
-                                        val lastEnd = currentProject.parts.maxOfOrNull { it.endMs } ?: 0
-                                        project = repo.addPart(currentProject.repoId, "Part ${currentProject.parts.size + 1}", lastEnd, lastEnd + 8000)
-                                    }
-                                    SmallActionPill(stringResource(R.string.mep_hub_auto_merge), accent = true, enabled = !busy) {
-                                        scope.launch {
-                                            busy = true
-                                            try {
-                                                if (state.inGroup) state.leaveGroups()
-                                                val report = withContext(Dispatchers.IO) {
-                                                    repo.autoMergeIntoMaster(
-                                                        repoId = currentProject.repoId,
-                                                        masterScene = state.project,
-                                                        targetMediaDir = state.store.mediaDir(state.projectId),
-                                                        fontsDir = File(context.filesDir, "fonts"),
-                                                    )
-                                                }
-                                                state.edit { report.updatedScene }
-                                                Toast.makeText(
-                                                    context,
-                                                    context.getString(R.string.mep_hub_merged_toast, report.mergedParts),
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                            } catch (t: Throwable) {
-                                                Toast.makeText(context, t.message ?: "Merge failed", Toast.LENGTH_LONG).show()
-                                            } finally {
-                                                busy = false
-                                            }
-                                        }
-                                    }
-                                    SmallActionPill(stringResource(R.string.mep_hub_import_part), enabled = !busy) {
-                                        importTargetPartId = null
-                                        importPicker.launch()
-                                    }
+                                    Text(
+                                        "${activePart.label} • Others dimmed",
+                                        color = Am.Accent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        stringResource(R.string.mep_hub_all_parts),
+                                        color = Am.OnDark,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.clickable {
+                                            MepSession.focusPart(state.projectId, null)
+                                        },
+                                    )
                                 }
+                            }
 
-                                currentProject.parts.forEach { part ->
-                                    PartSlotCard(
-                                        part = part,
-                                        enabled = !busy,
-                                        onEdit = {
-                                            if (state.inGroup) state.leaveGroups()
-                                            val (updatedMaster, containerId) = repo.ensurePartContainer(state.project, part, currentProject.spec)
-                                            state.edit { updatedMaster }
+                            currentProject.parts.forEach { part ->
+                                val isFocused = focusedPartId == part.id
+                                SimplePartRow(
+                                    part = part,
+                                    isFocused = isFocused,
+                                    enabled = !busy,
+                                    onFocus = {
+                                        if (state.inGroup) state.leaveGroups()
+                                        if (isFocused) {
+                                            MepSession.focusPart(state.projectId, null)
+                                        } else {
                                             project = repo.claimPart(currentProject.repoId, part.id, identity.editorId, identity.displayName)
+                                            MepSession.focusPart(state.projectId, part.id)
                                             state.playing = false
                                             state.frame = state.scene.frameAt(part.startMs)
-                                            state.enterGroup(containerId)
                                             onDismiss()
-                                        },
-                                        onCommit = {
-                                            commitMessage = "v${part.revisionCount + 1}: "
-                                            commitTarget = part
-                                        },
-                                        onHistory = { historyTarget = part },
-                                        onApprove = {
-                                            if (part.headCommit != null) {
-                                                project = repo.approvePart(currentProject.repoId, part.id)
+                                        }
+                                    },
+                                    onSetDuration = {
+                                        durationSecInput = (part.durationMs / 1000).coerceAtLeast(1)
+                                        durationTarget = part
+                                    },
+                                    onCommit = {
+                                        commitMessage = "v${part.revisionCount + 1}: "
+                                        commitTarget = part
+                                    },
+                                    onHistory = { historyTarget = part },
+                                    onApprove = {
+                                        if (part.headCommit != null) project = repo.approvePart(currentProject.repoId, part.id)
+                                    },
+                                    onExport = {
+                                        if (part.headCommit == null) {
+                                            Toast.makeText(context, "Commit this part first", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            scope.launch {
+                                                busy = true
+                                                try {
+                                                    val outFile = withContext(Dispatchers.IO) {
+                                                        val dir = stagedExportDir(context) ?: File(context.cacheDir, "mep-export")
+                                                        dir.mkdirs()
+                                                        val safeTitle = MepRepo.safeFileName("${currentProject.title}_${part.id}")
+                                                        repo.exportPartPackage(currentProject.repoId, part.id, part.headCommit, File(dir, "$safeTitle.abspart"))
+                                                    }
+                                                    shareExport(context, ExportResult(listOf(stagedExportUri(context, outFile)), "application/zip", outFile.name))
+                                                } catch (t: Throwable) {
+                                                    Toast.makeText(context, t.message ?: "Export failed", Toast.LENGTH_LONG).show()
+                                                } finally {
+                                                    busy = false
+                                                }
                                             }
-                                        },
-                                        onExport = {
-                                            if (part.headCommit == null) {
-                                                Toast.makeText(context, "Commit this part first before exporting", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onImport = {
+                                        importTargetPartId = part.id
+                                        importPicker.launch()
+                                    },
+                                    onDelete = if (currentProject.parts.size > 1) {
+                                        {
+                                            if (focusedPartId == part.id) MepSession.focusPart(state.projectId, null)
+                                            project = repo.removePart(currentProject.repoId, part.id)
+                                        }
+                                    } else null,
+                                )
+                            }
+
+                            Spacer(Modifier.height(2.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(Am.Button)
+                                        .clickable(enabled = !busy) {
+                                            val lastEnd = currentProject.parts.maxOfOrNull { it.endMs } ?: 0
+                                            val updated = repo.addPart(currentProject.repoId, "Part ${currentProject.parts.size + 1}", lastEnd, lastEnd + 6000)
+                                            project = updated
+                                            val maxEnd = updated.parts.maxOfOrNull { it.endMs } ?: state.project.totalTime
+                                            state.edit { s ->
+                                                val resized = if (maxEnd > s.totalTime) app.absentmotion.model.Scene(s.node.with("totalTime", "$maxEnd")) else s
+                                                resized.withBookmarks(updated.parts.map { it.startMs })
+                                            }
+                                        }
+                                        .padding(vertical = 9.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(stringResource(R.string.mep_hub_add_part), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                Box(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(Am.Accent)
+                                        .clickable(enabled = !busy) {
+                                            if (activePart != null) {
+                                                commitMessage = "v${activePart.revisionCount + 1}: "
+                                                commitTarget = activePart
                                             } else {
                                                 scope.launch {
                                                     busy = true
                                                     try {
-                                                        val outFile = withContext(Dispatchers.IO) {
-                                                            val dir = stagedExportDir(context) ?: File(context.cacheDir, "mep-export")
-                                                            dir.mkdirs()
-                                                            val safeTitle = MepRepo.safeFileName("${currentProject.title}_${part.id}")
-                                                            val target = File(dir, "$safeTitle.abspart")
-                                                            repo.exportPartPackage(currentProject.repoId, part.id, part.headCommit, target)
+                                                        if (state.inGroup) state.leaveGroups()
+                                                        val report = withContext(Dispatchers.IO) {
+                                                            repo.autoMergeIntoMaster(
+                                                                repoId = currentProject.repoId,
+                                                                masterScene = state.project,
+                                                                targetMediaDir = state.store.mediaDir(state.projectId),
+                                                                fontsDir = File(context.filesDir, "fonts"),
+                                                            )
                                                         }
-                                                        val uri = stagedExportUri(context, outFile)
-                                                        shareExport(context, ExportResult(listOf(uri), "application/zip", outFile.name))
+                                                        state.edit { report.updatedScene }
+                                                        Toast.makeText(context, context.getString(R.string.mep_hub_merged_toast, report.mergedParts), Toast.LENGTH_SHORT).show()
                                                     } catch (t: Throwable) {
-                                                        Toast.makeText(context, t.message ?: "Export failed", Toast.LENGTH_LONG).show()
+                                                        Toast.makeText(context, t.message ?: "Merge failed", Toast.LENGTH_LONG).show()
                                                     } finally {
                                                         busy = false
                                                     }
                                                 }
                                             }
-                                        },
-                                        onImportInto = {
-                                            importTargetPartId = part.id
-                                            importPicker.launch()
-                                        },
-                                    )
-                                }
-                            }
-
-                            1 -> {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Box(Modifier.weight(1f)) {
-                                        MepTextInput(value = nameInput, onValueChange = { nameInput = it }, placeholder = stringResource(R.string.mep_hub_display_name))
-                                    }
-                                    SmallActionPill("Save", accent = true) {
-                                        identity = repo.setDisplayName(nameInput)
-                                        MepPresenceHub.updatePeer(
-                                            currentProject.repoId,
-                                            MepPeerPresence(
-                                                peerId = identity.editorId,
-                                                displayName = identity.displayName,
-                                                isHost = identity.editorId == currentProject.hostId,
-                                                activity = MepPeerActivity.Online,
-                                                lastSeenMs = System.currentTimeMillis(),
-                                            ),
-                                            notifyOnline = false,
-                                        )
-                                        Toast.makeText(context, "Editor name updated", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                                Text(stringResource(R.string.mep_hub_online_editors), color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                peers.forEach { peer ->
-                                    PeerRow(peer, currentProject)
-                                }
-                                Box(
-                                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(10.dp),
-                                ) {
-                                    Text(stringResource(R.string.mep_hub_p2p_phase2_hint), color = Am.Caption, fontSize = 11.sp, lineHeight = 15.sp)
-                                }
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Text(stringResource(R.string.mep_hub_notifications), color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    if (notifications.any { it.unread }) {
-                                        Text(
-                                            stringResource(R.string.mep_hub_mark_read),
-                                            color = Am.Accent,
-                                            fontSize = 11.sp,
-                                            modifier = Modifier.clickable { MepPresenceHub.markAllRead(currentProject.repoId) },
-                                        )
-                                    }
-                                }
-                                if (notifications.isEmpty()) {
-                                    Text("No recent activity yet.", color = Am.Caption, fontSize = 12.sp)
-                                } else {
-                                    notifications.take(20).forEach { notif ->
-                                        NotificationRow(notif)
-                                    }
-                                }
-                            }
-
-                            2 -> {
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(Am.PanelInset)
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(stringResource(R.string.mep_hub_spec_lock), color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                        Text(
-                                            "${currentProject.spec.width}×${currentProject.spec.height} @ ${currentProject.spec.fps} fps • Cache ${formatBytes(repo.blobStore(currentProject.repoId).totalBytes())}",
-                                            color = Am.Caption,
-                                            fontSize = 11.sp,
-                                        )
-                                    }
-                                    Switch(
-                                        checked = currentProject.spec.locked,
-                                        onCheckedChange = { locked ->
-                                            project = repo.setSpecLocked(currentProject.repoId, locked)
-                                        },
-                                        colors = SwitchDefaults.colors(checkedThumbColor = Am.OnAccent, checkedTrackColor = Am.Accent),
-                                    )
-                                }
-
-                                Text(stringResource(R.string.mep_hub_review_notes), color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Box(Modifier.weight(1f)) {
-                                        MepTextInput(value = noteInput, onValueChange = { noteInput = it }, placeholder = stringResource(R.string.mep_hub_add_note_hint))
-                                    }
-                                    SmallActionPill("Add", accent = true) {
-                                        if (noteInput.isNotBlank()) {
-                                            val partId = currentProject.parts.firstOrNull { state.timeMs in it.startMs..it.endMs }?.id
-                                                ?: currentProject.parts.firstOrNull()?.id ?: "part-01"
-                                            project = repo.addReviewNote(currentProject.repoId, partId, state.timeMs, identity.editorId, identity.displayName, noteInput)
-                                            noteInput = ""
                                         }
+                                        .padding(vertical = 9.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        if (activePart != null) "${stringResource(R.string.mep_hub_commit)} ${activePart.label}" else stringResource(R.string.mep_hub_auto_merge),
+                                        color = Am.OnAccent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        } else {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(Modifier.weight(1f)) {
+                                    MepTextInput(nameInput, { nameInput = it }, stringResource(R.string.mep_hub_display_name))
+                                }
+                                SmallPill("Save", accent = true) {
+                                    identity = repo.setDisplayName(nameInput)
+                                    Toast.makeText(context, "Name saved", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+
+                            Text(stringResource(R.string.mep_hub_online_editors), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            peers.forEach { peer -> PeerRow(peer, currentProject) }
+
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(stringResource(R.string.mep_hub_notifications), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                if (notifications.any { it.unread }) {
+                                    Text(
+                                        stringResource(R.string.mep_hub_mark_read),
+                                        color = Am.Accent,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.clickable { MepPresenceHub.markAllRead(currentProject.repoId) },
+                                    )
+                                }
+                            }
+                            if (notifications.isEmpty()) {
+                                Text("No notifications yet.", color = Am.Caption, fontSize = 11.sp)
+                            } else {
+                                notifications.take(6).forEach { NotificationRow(it) }
+                            }
+
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Am.PanelInset)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(stringResource(R.string.mep_hub_spec_lock), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Text("Cache ${formatBytes(repo.blobStore(currentProject.repoId).totalBytes())}", color = Am.Caption, fontSize = 10.sp)
+                                }
+                                Switch(
+                                    checked = currentProject.spec.locked,
+                                    onCheckedChange = { project = repo.setSpecLocked(currentProject.repoId, it) },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Am.OnAccent, checkedTrackColor = Am.Accent),
+                                )
+                            }
+
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(Modifier.weight(1f)) {
+                                    MepTextInput(noteInput, { noteInput = it }, stringResource(R.string.mep_hub_add_note_hint))
+                                }
+                                SmallPill("Add", accent = true) {
+                                    if (noteInput.isNotBlank()) {
+                                        val pId = currentProject.parts.firstOrNull { state.timeMs in it.startMs..it.endMs }?.id
+                                            ?: currentProject.parts.firstOrNull()?.id ?: "part-01"
+                                        project = repo.addReviewNote(currentProject.repoId, pId, state.timeMs, identity.editorId, identity.displayName, noteInput)
+                                        noteInput = ""
                                     }
                                 }
-                                if (currentProject.notes.isEmpty()) {
-                                    Text("No timestamped notes yet. Seek to any frame and add feedback.", color = Am.Caption, fontSize = 12.sp)
-                                } else {
-                                    currentProject.notes.forEach { note ->
-                                        ReviewNoteRow(
-                                            note = note,
-                                            partLabel = currentProject.part(note.partId)?.label ?: note.partId,
-                                            onSeek = {
-                                                state.playing = false
-                                                if (state.inGroup) state.leaveGroups()
-                                                state.frame = state.scene.frameAt(note.timeMs)
-                                                onDismiss()
-                                            },
-                                            onToggleResolve = {
-                                                project = repo.resolveReviewNote(currentProject.repoId, note.id, !note.resolved)
-                                            },
-                                        )
-                                    }
-                                }
+                            }
+                            currentProject.notes.take(8).forEach { note ->
+                                ReviewNoteRow(
+                                    note = note,
+                                    partLabel = currentProject.part(note.partId)?.label ?: note.partId,
+                                    onSeek = {
+                                        state.playing = false
+                                        if (state.inGroup) state.leaveGroups()
+                                        state.frame = state.scene.frameAt(note.timeMs)
+                                        onDismiss()
+                                    },
+                                    onToggleResolve = { project = repo.resolveReviewNote(currentProject.repoId, note.id, !note.resolved) },
+                                )
                             }
                         }
                     }
@@ -606,8 +640,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                 DialogPill(stringResource(R.string.mep_hub_enable), primary = true, editor = true) {
                     identity = repo.setDisplayName(nameInput)
                     val created = repo.createFromProject(state.projectId, state.project, hostName = identity.displayName)
-                    val marks = created.parts.map { it.startMs }
-                    if (marks.isNotEmpty()) state.edit { it.withBookmarks(marks) }
+                    state.edit { it.withBookmarks(created.parts.map { p -> p.startMs }) }
                     project = created
                 }
             } else {
@@ -621,6 +654,91 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 }
 
 @Composable
+private fun SimplePartRow(
+    part: MepPartSlot,
+    isFocused: Boolean,
+    enabled: Boolean,
+    onFocus: () -> Unit,
+    onSetDuration: () -> Unit,
+    onCommit: () -> Unit,
+    onHistory: () -> Unit,
+    onApprove: () -> Unit,
+    onExport: () -> Unit,
+    onImport: () -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val statusColor = when (part.status) {
+        MepPartStatus.Open -> StatusOpen
+        MepPartStatus.Claimed -> StatusClaimed
+        MepPartStatus.Submitted -> StatusSubmitted
+        MepPartStatus.Revision -> StatusRevision
+        MepPartStatus.Approved -> StatusApproved
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isFocused) Am.Accent.copy(alpha = 0.12f) else Am.PanelInset)
+            .border(1.dp, if (isFocused) Am.Accent.copy(alpha = 0.65f) else Color.Transparent, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
+        Column(Modifier.weight(1f)) {
+            Text(part.label, color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                buildString {
+                    append(MepRepo.formatTimeRange(part.startMs, part.endMs))
+                    append(" (${(part.durationMs / 1000).coerceAtLeast(1)}s)")
+                    part.assigneeName?.let { append(" • ").append(it) }
+                    if (part.revisionCount > 0) append(" • v${part.revisionCount}")
+                },
+                color = Am.Caption,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        SmallPill(
+            label = stringResource(if (isFocused) R.string.mep_hub_active else R.string.mep_hub_focus),
+            accent = isFocused,
+            enabled = enabled,
+            onClick = onFocus,
+        )
+        Box {
+            Box(
+                Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(enabled = enabled) { menuOpen = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("⋮", color = Am.OnDark, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            }
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+                containerColor = Am.Button,
+            ) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_set_duration), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onSetDuration() })
+                DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_commit), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onCommit() })
+                DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_history), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onHistory() })
+                if (part.headCommit != null && part.status != MepPartStatus.Approved) {
+                    DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_approve), color = StatusApproved, fontSize = 13.sp) }, onClick = { menuOpen = false; onApprove() })
+                }
+                DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_export_part) + " .abspart", color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onExport() })
+                DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_import_part), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onImport() })
+                if (onDelete != null) {
+                    DropdownMenuItem(text = { Text("Delete", color = StatusRevision, fontSize = 13.sp) }, onClick = { menuOpen = false; onDelete() })
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MepTabPill(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Box(
         modifier
@@ -630,123 +748,51 @@ private fun MepTabPill(label: String, selected: Boolean, modifier: Modifier = Mo
             .padding(horizontal = 8.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            label,
-            color = if (selected) Am.OnAccent else Am.OnDark,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Text(label, color = if (selected) Am.OnAccent else Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
 @Composable
-private fun SmallActionPill(label: String, accent: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+private fun SmallPill(label: String, accent: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     Box(
         Modifier
             .clip(RoundedCornerShape(7.dp))
             .background(if (accent) Am.Accent else Am.Button)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            label,
-            color = if (accent) Am.OnAccent else Am.OnDark,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
+        Text(label, color = if (accent) Am.OnAccent else Am.OnDark, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 
 @Composable
-private fun PartSlotCard(
-    part: MepPartSlot,
-    enabled: Boolean,
-    onEdit: () -> Unit,
-    onCommit: () -> Unit,
-    onHistory: () -> Unit,
-    onApprove: () -> Unit,
-    onExport: () -> Unit,
-    onImportInto: () -> Unit,
-) {
-    val statusColor = when (part.status) {
-        MepPartStatus.Open -> StatusOpen
-        MepPartStatus.Claimed -> StatusClaimed
-        MepPartStatus.Submitted -> StatusSubmitted
-        MepPartStatus.Revision -> StatusRevision
-        MepPartStatus.Approved -> StatusApproved
-    }
-    Column(
+private fun StepPill(label: String, onClick: () -> Unit) {
+    Box(
         Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(Am.PanelInset)
-            .border(1.dp, statusColor.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(part.label, color = Am.OnDark, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    buildString {
-                        append(MepRepo.formatTimeRange(part.startMs, part.endMs))
-                        part.assigneeName?.let { append(" • ").append(it) }
-                        if (part.revisionCount > 0) append(" • v${part.revisionCount}")
-                        part.headCommit?.let { append(" (").append(it.take(6)).append(")") }
-                    },
-                    color = Am.Caption,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(statusColor.copy(alpha = 0.18f))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-            ) {
-                Text(part.status.name, color = statusColor, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            SmallActionPill(stringResource(R.string.mep_hub_edit_part), accent = true, enabled = enabled, onClick = onEdit)
-            SmallActionPill(stringResource(R.string.mep_hub_commit), enabled = enabled, onClick = onCommit)
-            SmallActionPill(stringResource(R.string.mep_hub_history), enabled = enabled, onClick = onHistory)
-            if (part.headCommit != null && part.status != MepPartStatus.Approved) {
-                SmallActionPill(stringResource(R.string.mep_hub_approve), enabled = enabled, onClick = onApprove)
-            }
-            SmallActionPill(stringResource(R.string.mep_hub_export_part), enabled = enabled, onClick = onExport)
-            SmallActionPill("Import", enabled = enabled, onClick = onImportInto)
-        }
+        Text(label, color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
 @Composable
 private fun CommitCard(commit: MepCommit, diffSummary: String, isHead: Boolean, onRollback: () -> Unit) {
-    val timeText = remember(commit.createdAt) {
-        SimpleDateFormat("HH:mm, dd MMM", Locale.getDefault()).format(Date(commit.createdAt))
-    }
+    val timeText = remember(commit.createdAt) { SimpleDateFormat("HH:mm, dd MMM", Locale.getDefault()).format(Date(commit.createdAt)) }
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text(commit.message, color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (isHead) {
-                Text("HEAD", color = StatusApproved, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-            } else {
-                SmallActionPill(stringResource(R.string.mep_hub_rollback), onClick = onRollback)
-            }
+            if (isHead) Text("HEAD", color = StatusApproved, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            else SmallPill(stringResource(R.string.mep_hub_rollback), onClick = onRollback)
         }
-        Text("${commit.authorName} • ${commit.hash.take(8)} • $timeText", color = Am.Caption, fontSize = 11.sp)
+        Text("${commit.authorName} • ${commit.hash.take(6)} • $timeText", color = Am.Caption, fontSize = 11.sp)
         Text(diffSummary, color = Am.Accent, fontSize = 11.sp)
     }
 }
@@ -766,39 +812,28 @@ private fun PeerRow(peer: MepPeerPresence, project: MepProject) {
         MepPeerActivity.Offline -> "Offline"
     }
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(horizontal = 10.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(Modifier.size(9.dp).clip(CircleShape).background(dot))
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(peer.displayName, color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                if (peer.isHost) {
-                    Text("HOST", color = Am.Accent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-            Text(statusText, color = Am.Caption, fontSize = 11.sp)
-        }
+        Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+        Text(peer.displayName, color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+        Text(statusText, color = Am.Caption, fontSize = 11.sp)
     }
 }
 
 @Composable
 private fun NotificationRow(notif: MepNotification) {
-    val timeText = remember(notif.timestamp) {
-        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(notif.timestamp))
-    }
+    val timeText = remember(notif.timestamp) { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(notif.timestamp)) }
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(horizontal = 10.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (notif.unread) {
-            Box(Modifier.size(7.dp).clip(CircleShape).background(Am.Accent))
-        }
+        if (notif.unread) Box(Modifier.size(6.dp).clip(CircleShape).background(Am.Accent))
         Column(Modifier.weight(1f)) {
-            Text(notif.title, color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            Text(notif.detail, color = Am.Caption, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(notif.title, color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Text(notif.detail, color = Am.Caption, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Text(timeText, color = Am.Caption, fontSize = 10.sp)
     }
@@ -807,40 +842,24 @@ private fun NotificationRow(notif: MepNotification) {
 @Composable
 private fun ReviewNoteRow(note: MepReviewNote, partLabel: String, onSeek: () -> Unit, onToggleResolve: () -> Unit) {
     Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Am.PanelInset)
-            .clickable(onClick = onSeek)
-            .padding(10.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).clickable(onClick = onSeek).padding(9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                "${MepRepo.formatTimeMs(note.timeMs)} • $partLabel • ${note.authorName}",
-                color = if (note.resolved) Am.Caption else Am.Accent,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
+        Column(Modifier.weight(1f)) {
+            Text("${MepRepo.formatTimeMs(note.timeMs)} • $partLabel", color = if (note.resolved) Am.Caption else Am.Accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             Text(note.text, color = if (note.resolved) Am.Caption else Am.OnDark, fontSize = 12.sp)
         }
-        SmallActionPill(if (note.resolved) "Done" else "Resolve", accent = !note.resolved, onClick = onToggleResolve)
+        SmallPill(if (note.resolved) "Done" else "Resolve", accent = !note.resolved, onClick = onToggleResolve)
     }
 }
 
 @Composable
 private fun MepTextInput(value: String, onValueChange: (String) -> Unit, placeholder: String) {
     Box(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Am.PanelInset)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(horizontal = 10.dp, vertical = 9.dp),
     ) {
-        if (value.isEmpty()) {
-            Text(placeholder, color = Am.Caption, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
+        if (value.isEmpty()) Text(placeholder, color = Am.Caption, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         BasicTextField(
             value = value,
             onValueChange = onValueChange,

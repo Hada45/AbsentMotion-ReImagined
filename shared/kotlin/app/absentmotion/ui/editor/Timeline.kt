@@ -348,6 +348,15 @@ fun Timeline(state: EditorState, modifier: Modifier = Modifier) {
     }
 
     LoadWaveforms(state.scene)
+    LaunchedEffect(state.projectId) {
+        val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            app.absentmotion.mep.MepRepo(state.store).findByMasterProject(state.projectId)
+        }
+        val activePart = loaded?.let { app.absentmotion.mep.MepSession.activePart(state.projectId) }
+        if (activePart != null && state.frame == 0 && activePart.startMs > 0) {
+            state.frame = state.scene.frameAt(activePart.startMs)
+        }
+    }
     LaunchedEffect(view, state.selectedId, state.revealCount) { if (deskLayout) view.revealRow() else view.revealSelected() }
     if (deskLayout) LaunchedEffect(view, view.layers.isEmpty()) { view.refit() }
     val appear = remember(state.selectedId) { Animatable(if (state.selectedId == null) 1f else 0f) }
@@ -2328,6 +2337,7 @@ private fun DrawScope.drawTimeline(view: TimelineView, measurer: TextMeasurer, s
             view.dropLineAt(DeskDrop.at)?.let { y -> drawLine(Am.Accent, Offset(0f, y), Offset(size.width, y), 2.dp.toPx()) }
         }
     }
+    if (!state.inGroup) drawMepPartsOverlay(view, time, measurer, styles, desktop)
     val marks = state.scene.bookmarks
     val onBookmark = marks.any { state.scene.frameAt(it) == state.frame }
     if (desktop) {
@@ -2336,6 +2346,69 @@ private fun DrawScope.drawTimeline(view: TimelineView, measurer: TextMeasurer, s
     } else {
         for (ms in marks) drawBookmark(time.x(ms.toFloat()), outline)
         drawPlayhead(time.originX, TimelineMath.timecode(state.playheadFrame, fps), measurer, styles, outline, onBookmark)
+    }
+}
+
+private fun DrawScope.drawMepPartsOverlay(
+    view: TimelineView,
+    time: TimeScale,
+    measurer: TextMeasurer,
+    styles: TimelineStyles,
+    desktop: Boolean,
+) {
+    val mep = app.absentmotion.mep.MepSession.projects[view.state.projectId] ?: return
+    if (mep.parts.isEmpty()) return
+    val leftBound = if (desktop) view.headerWidth else 0f
+    val top = view.rulerH
+    val height = (size.height - top).coerceAtLeast(0f)
+    if (height <= 0f) return
+    val active = app.absentmotion.mep.MepSession.activePart(view.state.projectId)
+    clipRect(left = leftBound, top = top, right = size.width, bottom = size.height) {
+        if (active != null) {
+            val activeStartX = time.x(active.startMs.toFloat()).coerceIn(leftBound, size.width)
+            val activeEndX = time.x(active.endMs.toFloat()).coerceIn(leftBound, size.width)
+            val dimColor = Am.TimelineBg.copy(alpha = 0.58f)
+            if (activeStartX > leftBound) {
+                drawRect(dimColor, Offset(leftBound, top), Size(activeStartX - leftBound, height))
+            }
+            if (activeEndX < size.width) {
+                drawRect(dimColor, Offset(activeEndX, top), Size(size.width - activeEndX, height))
+            }
+        }
+        val lineW = 1.dp.toPx()
+        val accentW = 1.5.dp.toPx()
+        val padX = 5.dp.toPx()
+        val padY = 1.5.dp.toPx()
+        val chipRadius = 4.dp.toPx()
+        for (part in mep.parts) {
+            val isFocused = active?.id == part.id
+            val sx = time.x(part.startMs.toFloat())
+            val ex = time.x(part.endMs.toFloat())
+            if (ex < leftBound - 20f || sx > size.width + 20f) continue
+            val borderCol = if (isFocused) Am.Accent.copy(alpha = 0.85f) else Am.OnDark.copy(alpha = 0.16f)
+            val stroke = if (isFocused) accentW else lineW
+            if (sx in leftBound..size.width) {
+                drawLine(borderCol, Offset(sx, top), Offset(sx, size.height), stroke)
+            }
+            if (ex in leftBound..size.width) {
+                drawLine(borderCol, Offset(ex, top), Offset(ex, size.height), stroke)
+            }
+            val labelX = max(sx + 4.dp.toPx(), leftBound + 4.dp.toPx())
+            if (ex - labelX >= 28.dp.toPx()) {
+                val style = styles.ruler.copy(
+                    color = if (isFocused) Am.OnAccent else Am.OnDark.copy(alpha = if (active == null) 0.72f else 0.45f),
+                    fontSize = 9.5.sp,
+                )
+                val layout = measurer.measure(part.label, style, maxLines = 1)
+                val w = layout.size.width + padX * 2
+                val h = layout.size.height + padY * 2
+                if (labelX + w <= ex - 2.dp.toPx()) {
+                    val bg = if (isFocused) Am.Accent.copy(alpha = 0.9f) else Am.Field.copy(alpha = if (active == null) 0.78f else 0.55f)
+                    drawRoundRect(bg, Offset(labelX, top + 3.dp.toPx()), Size(w, h), CornerRadius(chipRadius))
+                    drawText(layout, topLeft = Offset(labelX + padX, top + 3.dp.toPx() + padY))
+                }
+            }
+        }
     }
 }
 

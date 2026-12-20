@@ -3633,4 +3633,16 @@
     <string name="mep_hub_commit_hint">Commit message (e.g. v1 timing + 3D shake)</string>
     <string name="mep_hub_rollback">Rollback</string>
     <string name="mep_hub_merged_toast">Merged %1$d part(s) into Master Timeline</string>
+    <string name="newproject_segment_collab">COLLAB</string>
+    <string name="newproject_collab_host">Host Room</string>
+    <string name="newproject_collab_join">Join Room</string>
+    <string name="newproject_create_mep_room">CREATE MEP ROOM</string>
+    <string name="newproject_join_mep_room">JOIN ROOM</string>
+    <string name="mep_hub_tab_room">Room</string>
+    <string name="mep_hub_focus">Focus</string>
+    <string name="mep_hub_active">Active</string>
+    <string name="mep_hub_all_parts">All Parts</string>
+    <string name="mep_hub_set_duration">Set duration</string>
+    <string name="mep_hub_room_code_label">Room Code</string>
+    <string name="mep_hub_your_part">Your Part</string>
 </resources>

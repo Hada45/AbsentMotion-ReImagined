@@ -198,6 +198,7 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
             if (mepProject != null) {
                 val online = mepPeers.count { it.activity != app.absentmotion.mep.MepPeerActivity.Offline }.coerceAtLeast(1)
                 val unread = mepNotifs.count { it.unread }
+                val activePart = app.absentmotion.mep.MepSession.activePart(state.projectId)
                 Row(
                     Modifier
                         .padding(end = 4.dp)
@@ -210,7 +211,12 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
                 ) {
                     Box(Modifier.size(7.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0xFF22C55E)))
                     Spacer(Modifier.width(5.dp))
-                    Text("MEP $online", color = Am.OnDark, fontSize = 11.sp, maxLines = 1)
+                    Text(
+                        if (activePart != null) "${activePart.label} • $online" else "MEP $online",
+                        color = Am.OnDark,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                    )
                     if (unread > 0) {
                         Spacer(Modifier.width(4.dp))
                         Box(Modifier.size(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Am.Accent))

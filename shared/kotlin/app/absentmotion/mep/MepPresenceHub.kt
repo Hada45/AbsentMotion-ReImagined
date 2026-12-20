@@ -1,11 +1,37 @@
 package app.absentmotion.mep
 
+import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+object MepSession {
+    val projects = mutableStateMapOf<String, MepProject>()
+    val focusedPartIds = mutableStateMapOf<String, String>()
+
+    fun bind(project: MepProject) {
+        projects[project.masterProjectId] = project
+    }
+
+    fun focusPart(masterProjectId: String, partId: String?) {
+        if (partId == null) focusedPartIds.remove(masterProjectId)
+        else focusedPartIds[masterProjectId] = partId
+    }
+
+    fun activePart(masterProjectId: String): MepPartSlot? {
+        val project = projects[masterProjectId] ?: return null
+        val partId = focusedPartIds[masterProjectId] ?: return null
+        return project.part(partId)
+    }
+
+    fun unbind(masterProjectId: String) {
+        projects.remove(masterProjectId)
+        focusedPartIds.remove(masterProjectId)
+    }
+}
 
 interface MepTransport {
     val connected: StateFlow<Boolean>

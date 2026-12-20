@@ -212,4 +212,20 @@ class MepRepoTest {
         assertEquals(0, MepPresenceHub.unreadCount(repoId))
         MepPresenceHub.clear(repoId)
     }
+
+    @Test
+    fun setPartDurationCascadesAndFindByRoomCodeWorks() {
+        val repo = MepRepo(temp.newFolder("mep-dur"))
+        val ranges = MepRepo.rangesFromDurationsSec(listOf(5, 6, 7))
+        val project = repo.createFromProject("p600", emptyScene(totalTime = 18_000), partRanges = ranges, customRoomCode = "AM-MEP-TEST-1234")
+
+        val found = repo.findByRoomCode("am-mep-test-1234")
+        assertNotNull(found)
+        assertEquals(project.repoId, found!!.repoId)
+
+        val resized = repo.setPartDurationSec(project.repoId, "part-01", 10)
+        assertEquals(0 to 10_000, resized.parts[0].startMs to resized.parts[0].endMs)
+        assertEquals(10_000 to 16_000, resized.parts[1].startMs to resized.parts[1].endMs)
+        assertEquals(16_000 to 23_000, resized.parts[2].startMs to resized.parts[2].endMs)
+    }
 }

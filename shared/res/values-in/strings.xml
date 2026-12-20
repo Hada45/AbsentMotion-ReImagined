@@ -3553,4 +3553,16 @@
     <string name="mep_hub_commit_hint">Pesan commit (mis. v1 timing + shake 3D)</string>
     <string name="mep_hub_rollback">Rollback</string>
     <string name="mep_hub_merged_toast">%1$d part berhasil digabung ke Master Timeline</string>
+    <string name="newproject_segment_collab">KOLAB</string>
+    <string name="newproject_collab_host">Buat Room</string>
+    <string name="newproject_collab_join">Gabung Room</string>
+    <string name="newproject_create_mep_room">BUAT ROOM KOLABORASI</string>
+    <string name="newproject_join_mep_room">GABUNG KOLABORASI</string>
+    <string name="mep_hub_tab_room">Room</string>
+    <string name="mep_hub_focus">Fokus</string>
+    <string name="mep_hub_active">Aktif</string>
+    <string name="mep_hub_all_parts">Semua Part</string>
+    <string name="mep_hub_set_duration">Atur durasi</string>
+    <string name="mep_hub_room_code_label">Kode Room</string>
+    <string name="mep_hub_your_part">Part Kamu</string>
 </resources>

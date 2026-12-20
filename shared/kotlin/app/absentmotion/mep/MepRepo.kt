@@ -58,7 +58,14 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
     fun findByMasterProject(masterProjectId: String): MepProject? {
         val idx = readIndex()
         val repoId = idx.optString(masterProjectId, "").takeIf { it.isNotEmpty() } ?: return null
-        return load(repoId)
+        return load(repoId)?.also(MepSession::bind)
+    }
+
+    @Synchronized
+    fun findByRoomCode(roomCode: String): MepProject? {
+        val normalized = normalizeRoomCode(roomCode)
+        if (normalized.isEmpty()) return null
+        return listProjects().firstOrNull { normalizeRoomCode(it.roomCode) == normalized }?.also(MepSession::bind)
     }
 
     @Synchronized
@@ -80,6 +87,8 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         scene: Scene,
         hostName: String? = null,
         partRanges: List<Pair<Int, Int>>? = null,
+        customRoomCode: String? = null,
+        partLabels: List<String>? = null,
     ): MepProject {
         findByMasterProject(masterProjectId)?.let { return it }
         val id = localIdentity().let { if (!hostName.isNullOrBlank()) setDisplayName(hostName) else it }
@@ -105,7 +114,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             val num = i + 1
             MepPartSlot(
                 id = String.format(Locale.ROOT, "part-%02d", num),
-                label = "Part $num",
+                label = partLabels?.getOrNull(i)?.trim()?.takeIf { it.isNotEmpty() } ?: "Part $num",
                 startMs = start.coerceAtLeast(0),
                 endMs = end.coerceAtLeast(start + 500),
                 updatedAt = ts,
@@ -115,7 +124,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             repoId = repoId,
             masterProjectId = masterProjectId,
             title = scene.title.ifBlank { "MEP Project" },
-            roomCode = generateRoomCode(),
+            roomCode = customRoomCode?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: generateRoomCode(),
             hostId = id.editorId,
             hostName = id.displayName,
             spec = spec,
@@ -145,6 +154,29 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             now = ts,
         )
         return project
+    }
+
+    @Synchronized
+    fun setPartDurationSec(repoId: String, partId: String, durationSec: Int): MepProject {
+        val current = requireProject(repoId)
+        val cleanDurMs = durationSec.coerceIn(1, 300) * 1000
+        val sorted = current.parts.sortedBy { it.startMs }
+        val idx = sorted.indexOfFirst { it.id == partId }
+        if (idx < 0) return current
+        val ts = now()
+        val rebuilt = ArrayList<MepPartSlot>(sorted.size)
+        var cursor = sorted[0].startMs
+        for (i in sorted.indices) {
+            val slot = sorted[i]
+            val dur = if (i == idx) cleanDurMs else slot.durationMs.coerceAtLeast(1000)
+            val start = if (i == 0) slot.startMs else cursor
+            val end = start + dur
+            rebuilt += slot.copy(startMs = start, endMs = end, updatedAt = if (i >= idx) ts else slot.updatedAt)
+            cursor = end
+        }
+        val updated = current.copy(parts = rebuilt, updatedAt = ts)
+        saveProject(updated)
+        return updated
     }
 
     @Synchronized
@@ -413,7 +445,19 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             }
             return out
         }
-        return Scene(buildPartInnerScene(part, spec, emptyList()))
+        val overlapping = masterScene.layers
+            .filter { it.node[MEP_PART_ATTR] == null && it.kind != "audio" && it.endTime > part.startMs && it.startTime < part.endMs }
+            .map { layer ->
+                val relStart = (layer.startTime - part.startMs).coerceAtLeast(0)
+                val relEnd = (layer.endTime - part.startMs).coerceIn(relStart + 1, part.durationMs.coerceAtLeast(1000))
+                layer.node.with("startTime", "$relStart").with("endTime", "$relEnd")
+            }
+        var out = Scene(buildPartInnerScene(part, spec, overlapping))
+        val uris = out.node.mediaUris()
+        for (record in masterScene.media) {
+            if (record.uri in uris) out = out.withMedia(record)
+        }
+        return out
     }
 
     @Synchronized
@@ -874,6 +918,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
 
     private fun saveProject(project: MepProject) {
         writeAtomically(manifestFile(project.repoId), project.toJson().toString(2))
+        MepSession.bind(project)
     }
 
     private fun writeCommit(repoId: String, commit: MepCommit) {
@@ -926,6 +971,19 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         fun generateRoomCode(): String {
             fun block() = buildString(4) { repeat(4) { append(RoomAlphabet[RandomGen.nextInt(RoomAlphabet.length)]) } }
             return "AM-MEP-${block()}-${block()}"
+        }
+
+        fun normalizeRoomCode(raw: String): String =
+            raw.trim().uppercase(Locale.ROOT).replace(Regex("[^A-Z0-9-]"), "")
+
+        fun rangesFromDurationsSec(durationsSec: List<Int>): List<Pair<Int, Int>> {
+            var cursor = 0
+            return durationsSec.map { sec ->
+                val dur = sec.coerceIn(1, 300) * 1000
+                val pair = cursor to (cursor + dur)
+                cursor += dur
+                pair
+            }
         }
 
         fun formatTimeMs(ms: Int): String {

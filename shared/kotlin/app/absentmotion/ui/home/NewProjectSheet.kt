@@ -160,8 +160,17 @@ internal val Aspects = listOf(
 
 internal const val CUSTOM = "custom"
 
+internal enum class SheetMode { Project, Asset, Collab }
+
 internal class Form(saved: NewProjectChoice, val titles: List<String>, val names: DefaultNames, initialElement: Boolean) {
-    var element by mutableStateOf(initialElement)
+    var mode by mutableStateOf(if (initialElement) SheetMode.Asset else SheetMode.Project)
+    val element: Boolean get() = mode == SheetMode.Asset
+    val collab: Boolean get() = mode == SheetMode.Collab
+    var collabJoin by mutableStateOf(false)
+    var editorName by mutableStateOf("Host")
+    var joinRoomCode by mutableStateOf("")
+    var joinPartNumber by mutableIntStateOf(1)
+    var partDurationsSec = androidx.compose.runtime.mutableStateListOf(6, 6, 6, 6)
     var name by mutableStateOf(names.of(initialElement, titles))
     var aspect by mutableStateOf(saved.aspect)
     var resolution by mutableIntStateOf(saved.resolution)
@@ -182,11 +191,20 @@ internal class Form(saved: NewProjectChoice, val titles: List<String>, val names
             return if (a >= b) long to resolution else resolution to long
         }
 
-    fun switchType(on: Boolean) {
-        if (on == element) return
-        if (name == names.of(element, titles)) name = names.of(on, titles)
-        element = on
+    fun switchMode(next: SheetMode) {
+        if (next == mode) return
+        val wasDefault = name == names.of(element, titles) || name == "MEP Collab"
+        mode = next
+        if (wasDefault) {
+            name = when (next) {
+                SheetMode.Collab -> "MEP Collab"
+                SheetMode.Asset -> names.of(true, titles)
+                SheetMode.Project -> names.of(false, titles)
+            }
+        }
     }
+
+    fun switchType(on: Boolean) = switchMode(if (on) SheetMode.Asset else SheetMode.Project)
 
     fun editWidth(text: String) {
         customW = text.filter(Char::isDigit).take(4)
@@ -305,7 +323,12 @@ fun NewProjectSheet(
 ) {
     BackHandler(onBack = onClose)
     val context = LocalContext.current
-    val form = remember(opening) { Form(settings.newProject, existingTitles, DefaultNames(context), initialElement) }
+    val repo = remember(store) { app.absentmotion.mep.MepRepo(store) }
+    val form = remember(opening) {
+        Form(settings.newProject, existingTitles, DefaultNames(context), initialElement).apply {
+            editorName = repo.localIdentity().displayName
+        }
+    }
     val scope = rememberCoroutineScope()
     var creating by remember { mutableStateOf(false) }
     val card = app.absentmotion.ui.editor.LocalTablet.current
@@ -313,15 +336,66 @@ fun NewProjectSheet(
         if (creating) return@create
         creating = true
         settings.newProject = form.choice()
-        val scene = form.scene()
         scope.launch {
             val id = try {
-                withContext(Dispatchers.IO) { store.create(scene) }
+                withContext(Dispatchers.IO) {
+                    if (!form.collab) {
+                        store.create(form.scene())
+                    } else if (form.collabJoin) {
+                        val code = app.absentmotion.mep.MepRepo.normalizeRoomCode(form.joinRoomCode)
+                        require(code.isNotEmpty()) { "Enter Room Code" }
+                        val idInfo = repo.setDisplayName(form.editorName)
+                        val existing = repo.findByRoomCode(code)
+                        if (existing != null) {
+                            val chosen = existing.parts.getOrNull((form.joinPartNumber - 1).coerceIn(0, existing.parts.lastIndex))
+                                ?: existing.parts.first()
+                            repo.claimPart(existing.repoId, chosen.id, idInfo.editorId, idInfo.displayName)
+                            app.absentmotion.mep.MepSession.focusPart(existing.masterProjectId, chosen.id)
+                            existing.masterProjectId
+                        } else {
+                            val partCount = maxOf(form.joinPartNumber, 6)
+                            val ranges = app.absentmotion.mep.MepRepo.rangesFromDurationsSec(List(partCount) { 6 })
+                            val totalMs = ranges.last().second
+                            val base = form.scene()
+                            val scene = Scene(base.node.with("title", "MEP $code").with("totalTime", "$totalMs"))
+                                .withBookmarks(ranges.map { it.first })
+                            val projectId = store.create(scene)
+                            val mep = repo.createFromProject(
+                                masterProjectId = projectId,
+                                scene = scene,
+                                hostName = idInfo.displayName,
+                                partRanges = ranges,
+                                customRoomCode = code,
+                            )
+                            val targetPart = mep.parts.getOrNull(form.joinPartNumber - 1) ?: mep.parts.first()
+                            repo.claimPart(mep.repoId, targetPart.id, idInfo.editorId, idInfo.displayName)
+                            app.absentmotion.mep.MepSession.focusPart(projectId, targetPart.id)
+                            projectId
+                        }
+                    } else {
+                        val idInfo = repo.setDisplayName(form.editorName)
+                        val durations = form.partDurationsSec.toList().ifEmpty { listOf(6, 6, 6, 6) }
+                        val ranges = app.absentmotion.mep.MepRepo.rangesFromDurationsSec(durations)
+                        val totalMs = ranges.last().second
+                        val base = form.scene()
+                        val scene = Scene(base.node.with("totalTime", "$totalMs"))
+                            .withBookmarks(ranges.map { it.first })
+                        val projectId = store.create(scene)
+                        repo.createFromProject(
+                            masterProjectId = projectId,
+                            scene = scene,
+                            hostName = idInfo.displayName,
+                            partRanges = ranges,
+                        )
+                        app.absentmotion.mep.MepSession.focusPart(projectId, null)
+                        projectId
+                    }
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 creating = false
                 throw e
             } catch (e: Exception) {
-                Toast.makeText(context, context.getString(R.string.home_create_project_failed), Toast.LENGTH_LONG).show()
+                Toast.makeText(context, e.message ?: context.getString(R.string.home_create_project_failed), Toast.LENGTH_LONG).show()
                 creating = false
                 return@launch
             }
@@ -340,7 +414,7 @@ fun NewProjectSheet(
             ) {
                 val density = LocalDensity.current
                 CompositionLocalProvider(LocalDensity provides Density(density.density * minOf(1f, maxWidth / SheetWidth), density.fontScale)) {
-                    SheetBody(form, settings, card, onClose, create)
+                    SheetBody(form, settings, repo, card, onClose, create)
                 }
             }
         }
@@ -348,7 +422,7 @@ fun NewProjectSheet(
 }
 
 @Composable
-private fun SheetBody(form: Form, settings: AppSettings, card: Boolean, onClose: () -> Unit, onCreate: () -> Unit) {
+private fun SheetBody(form: Form, settings: AppSettings, repo: app.absentmotion.mep.MepRepo, card: Boolean, onClose: () -> Unit, onCreate: () -> Unit) {
     val wide = LocalAdaptiveSpace.current?.wide == true
     val pinned = card && HomeChrome.systemBar
     Column(
@@ -364,10 +438,16 @@ private fun SheetBody(form: Form, settings: AppSettings, card: Boolean, onClose:
             }
             Text(stringResource(R.string.home_new_project), Modifier.padding(start = 4.dp), color = Am.Navy, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1)
         }
-        if (pinned) Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) { ProjectFields(form, settings, card) }
-        else ProjectFields(form, settings, card)
+        if (pinned) Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) { ProjectFields(form, settings, repo, card) }
+        else ProjectFields(form, settings, repo, card)
         Spacer(Modifier.height(12.dp))
-        AccentPill(stringResource(if (form.element) R.string.newproject_create_asset else R.string.newproject_create_project), Modifier.padding(horizontal = 32.dp).fillMaxWidth(), onClick = onCreate)
+        val ctaLabel = when {
+            form.collab && form.collabJoin -> stringResource(R.string.newproject_join_mep_room)
+            form.collab -> stringResource(R.string.newproject_create_mep_room)
+            form.element -> stringResource(R.string.newproject_create_asset)
+            else -> stringResource(R.string.newproject_create_project)
+        }
+        AccentPill(ctaLabel, Modifier.padding(horizontal = 32.dp).fillMaxWidth(), onClick = onCreate)
         Spacer(Modifier.height(if (card) 32.dp else 28.dp))
         if (!card) {
             Box(
@@ -382,9 +462,33 @@ private fun SheetBody(form: Form, settings: AppSettings, card: Boolean, onClose:
 }
 
 @Composable
-private fun ColumnScope.ProjectFields(form: Form, settings: AppSettings, card: Boolean) {
+private fun ColumnScope.ProjectFields(form: Form, settings: AppSettings, repo: app.absentmotion.mep.MepRepo, card: Boolean) {
     var savedPages by remember { mutableStateOf(emptyList<List<SavedSize>>()) }
     val pages = if (PlatformFeatures.desktop) null else rememberPagerState { 1 + savedPages.size }
+    if (form.collab) {
+        Spacer(Modifier.height(if (card) 12.dp else 26.dp))
+        TypeToggle(form)
+        Spacer(Modifier.height(16.dp))
+        CollabModeToggle(form)
+        Spacer(Modifier.height(18.dp))
+        if (form.collabJoin) {
+            CollabJoinFields(form, repo)
+        } else {
+            NameField(form)
+            Spacer(Modifier.height(12.dp))
+            CollabSimpleField(stringResource(R.string.mep_hub_display_name), form.editorName, { form.editorName = it }, "Host")
+            Spacer(Modifier.height(12.dp))
+            AspectRow(form)
+            Spacer(Modifier.height(10.dp))
+            SizeRow(form)
+            Spacer(Modifier.height(12.dp))
+            FormRow(stringResource(R.string.newproject_frame_rate)) { FrameRateField(form) }
+            Spacer(Modifier.height(16.dp))
+            CollabHostPartsBuilder(form)
+            Spacer(Modifier.height(8.dp))
+        }
+        return
+    }
     val identity: @Composable ColumnScope.() -> Unit = {
         Spacer(Modifier.height(if (card) 12.dp else 30.dp))
         TypeToggle(form)
@@ -432,15 +536,199 @@ private fun ColumnScope.ProjectFields(form: Form, settings: AppSettings, card: B
 
 @Composable
 private fun TypeToggle(form: Form) {
-    val shift by androidx.compose.animation.core.animateFloatAsState(if (form.element) 1f else 0f, androidx.compose.animation.core.tween(220), label = "type")
+    val target = when (form.mode) {
+        SheetMode.Project -> 0f
+        SheetMode.Asset -> 1f
+        SheetMode.Collab -> 2f
+    }
+    val shift by androidx.compose.animation.core.animateFloatAsState(target, androidx.compose.animation.core.tween(220), label = "type")
     BoxWithConstraints(Modifier.padding(horizontal = 32.dp).fillMaxWidth().height(44.dp).background(Am.Card, FieldShape).padding(3.dp)) {
-        val gap = 6.dp
-        val half = (maxWidth - gap) / 2
-        Box(Modifier.offset(x = (half + gap) * shift).width(half).fillMaxHeight().shadow(3.dp, FieldShape).background(Am.Navy, FieldShape))
+        val gap = 4.dp
+        val third = (maxWidth - gap * 2) / 3
+        Box(Modifier.offset(x = (third + gap) * shift).width(third).fillMaxHeight().shadow(3.dp, FieldShape).background(Am.Navy, FieldShape))
         Row(Modifier.fillMaxSize().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(gap)) {
-            Segment(stringResource(R.string.newproject_segment_project), 1f - shift, !form.element, Modifier.weight(1f)) { form.switchType(false) }
-            Segment(stringResource(R.string.newproject_segment_asset), shift, form.element, Modifier.weight(1f)) { form.switchType(true) }
+            Segment(stringResource(R.string.newproject_segment_project), (1f - kotlin.math.abs(shift - 0f)).coerceIn(0f, 1f), form.mode == SheetMode.Project, Modifier.weight(1f)) { form.switchMode(SheetMode.Project) }
+            Segment(stringResource(R.string.newproject_segment_asset), (1f - kotlin.math.abs(shift - 1f)).coerceIn(0f, 1f), form.mode == SheetMode.Asset, Modifier.weight(1f)) { form.switchMode(SheetMode.Asset) }
+            Segment(stringResource(R.string.newproject_segment_collab), (1f - kotlin.math.abs(shift - 2f)).coerceIn(0f, 1f), form.mode == SheetMode.Collab, Modifier.weight(1f)) { form.switchMode(SheetMode.Collab) }
         }
+    }
+}
+
+@Composable
+private fun CollabModeToggle(form: Form) {
+    Row(
+        Modifier.padding(horizontal = 32.dp).fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val hostSelected = !form.collabJoin
+        Box(
+            Modifier
+                .weight(1f)
+                .height(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (hostSelected) Am.Accent else Am.Card)
+                .clickable { form.collabJoin = false },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(stringResource(R.string.newproject_collab_host), color = if (hostSelected) Am.OnAccent else Am.Navy, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Box(
+            Modifier
+                .weight(1f)
+                .height(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (!hostSelected) Am.Accent else Am.Card)
+                .clickable { form.collabJoin = true },
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(stringResource(R.string.newproject_collab_join), color = if (!hostSelected) Am.OnAccent else Am.Navy, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun CollabSimpleField(label: String, value: String, onValueChange: (String) -> Unit, placeholder: String) {
+    Column(Modifier.padding(horizontal = 32.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, color = DimText, fontSize = 12.sp)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .clip(FieldShape)
+                .background(Am.Card)
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (value.isEmpty()) Text(placeholder, color = DimText, fontSize = 14.sp)
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = TextStyle(color = Ink, fontSize = 14.sp).withUiFont(),
+                cursorBrush = SolidColor(Am.Navy),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CollabHostPartsBuilder(form: Form) {
+    val totalSec = form.partDurationsSec.sum()
+    Column(Modifier.padding(horizontal = 32.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Parts (${form.partDurationsSec.size}) • ${app.absentmotion.mep.MepRepo.formatTimeMs(totalSec * 1000)}", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Am.Card)
+                    .clickable { if (form.partDurationsSec.size < 24) form.partDurationsSec.add(form.partDurationsSec.lastOrNull() ?: 6) }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(stringResource(R.string.mep_hub_add_part), color = Am.Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        var cursorSec = 0
+        form.partDurationsSec.forEachIndexed { idx, sec ->
+            val startSec = cursorSec
+            val endSec = startSec + sec
+            cursorSec = endSec
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Am.Card)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Part ${idx + 1}", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("${app.absentmotion.mep.MepRepo.formatTimeRange(startSec * 1000, endSec * 1000)}", color = DimText, fontSize = 11.sp)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        Modifier
+                            .size(26.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Am.SheetBg)
+                            .clickable { if (sec > 1) form.partDurationsSec[idx] = sec - 1 },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("−", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Text("${sec}s", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.widthIn(min = 28.dp), textAlign = TextAlign.Center)
+                    Box(
+                        Modifier
+                            .size(26.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Am.SheetBg)
+                            .clickable { if (sec < 120) form.partDurationsSec[idx] = sec + 1 },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("+", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+                    if (form.partDurationsSec.size > 1) {
+                        Box(
+                            Modifier
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { form.partDurationsSec.removeAt(idx) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("×", color = DimText, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollabJoinFields(form: Form, repo: app.absentmotion.mep.MepRepo) {
+    val matched = remember(form.joinRoomCode) { repo.findByRoomCode(form.joinRoomCode) }
+    val partCount = matched?.parts?.size ?: 12
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        CollabSimpleField(
+            label = stringResource(R.string.mep_hub_room_code_label),
+            value = form.joinRoomCode,
+            onValueChange = { form.joinRoomCode = it.uppercase() },
+            placeholder = "AM-MEP-XXXX-XXXX",
+        )
+        CollabSimpleField(
+            label = stringResource(R.string.mep_hub_display_name),
+            value = form.editorName,
+            onValueChange = { form.editorName = it },
+            placeholder = "Editor",
+        )
+        Column(Modifier.padding(horizontal = 32.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.mep_hub_your_part), color = DimText, fontSize = 12.sp)
+                if (matched != null) {
+                    Text("${matched.title} (${matched.parts.size} parts)", color = Am.Accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (num in 1..partCount) {
+                    val picked = form.joinPartNumber == num
+                    val label = matched?.parts?.getOrNull(num - 1)?.label ?: "Part $num"
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (picked) Am.Accent else Am.Card)
+                            .clickable { form.joinPartNumber = num }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        Text(label, color = if (picked) Am.OnAccent else Am.Navy, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
     }
 }
 
