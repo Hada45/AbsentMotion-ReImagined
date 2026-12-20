@@ -11,6 +11,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_lite::StreamExt;
+use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -120,6 +121,7 @@ impl ProtocolHandler for MepRpcHandler {
 struct NodeState {
     rt: Runtime,
     endpoint: Endpoint,
+    mem_lookup: MemoryLookup,
     router: Router,
     gossip: Gossip,
     repos: Arc<RwLock<HashMap<String, LocalRepoEntry>>>,
@@ -241,6 +243,7 @@ async fn handle_rpc_connection(
             };
             let _ = write_frame(&mut send, &serde_json::to_vec(&hdr).unwrap_or_default()).await;
             let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
             return Ok(());
         }
     };
@@ -255,6 +258,7 @@ async fn handle_rpc_connection(
             };
             let _ = write_frame(&mut send, &serde_json::to_vec(&hdr).unwrap_or_default()).await;
             let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
             return Ok(());
         }
     };
@@ -371,6 +375,7 @@ async fn handle_rpc_connection(
         }
     }
     let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(5), connection.closed()).await;
     Ok(())
 }
 
@@ -396,9 +401,11 @@ async fn rpc_call_bytes(
     let hdr_bytes = decrypt_box(room_key, &raw_hdr).unwrap_or(raw_hdr);
     let hdr: RpcHeader = serde_json::from_slice(&hdr_bytes).map_err(|e| e.to_string())?;
     if !hdr.ok {
+        conn.close(0u32.into(), b"err");
         return Err(hdr.error.unwrap_or_else(|| "rpc error".to_string()));
     }
     let enc_body = read_frame(&mut recv).await?;
+    conn.close(0u32.into(), b"ok");
     decrypt_box(room_key, &enc_body)
 }
 
@@ -462,6 +469,7 @@ async fn rpc_fetch_blob(
         let plain = decrypt_box(room_key, &frame)?;
         out.write_all(&plain).map_err(|e| e.to_string())?;
     }
+    conn.close(0u32.into(), b"ok");
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
 
@@ -590,33 +598,44 @@ pub fn start_node_impl(storage_dir: &str) -> String {
         Err(e) => return serde_json::json!({"ok": false, "error": e}).to_string(),
     };
 
-    let init: Result<(Endpoint, Router, Gossip, Arc<RwLock<HashMap<String, LocalRepoEntry>>>), String> =
-        rt.block_on(async {
-            let endpoint = Endpoint::builder(presets::N0)
-                .secret_key(secret)
-                .bind()
-                .await
-                .map_err(|e| e.to_string())?;
-            let _ = tokio::time::timeout(Duration::from_secs(4), endpoint.online()).await;
-            let repos = Arc::new(RwLock::new(HashMap::new()));
-            let gossip = Gossip::builder().spawn(endpoint.clone());
-            let rpc_handler = MepRpcHandler {
-                repos: repos.clone(),
-            };
-            let router = Router::builder(endpoint.clone())
-                .accept(iroh_gossip::ALPN, gossip.clone())
-                .accept(MEP_ALPN, rpc_handler)
-                .spawn();
-            Ok((endpoint, router, gossip, repos))
-        });
+    let init: Result<
+        (
+            Endpoint,
+            MemoryLookup,
+            Router,
+            Gossip,
+            Arc<RwLock<HashMap<String, LocalRepoEntry>>>,
+        ),
+        String,
+    > = rt.block_on(async {
+        let mem_lookup = MemoryLookup::new();
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(secret)
+            .address_lookup(mem_lookup.clone())
+            .bind()
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = tokio::time::timeout(Duration::from_secs(4), endpoint.online()).await;
+        let repos = Arc::new(RwLock::new(HashMap::new()));
+        let gossip = Gossip::builder().spawn(endpoint.clone());
+        let rpc_handler = MepRpcHandler {
+            repos: repos.clone(),
+        };
+        let router = Router::builder(endpoint.clone())
+            .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(MEP_ALPN, rpc_handler)
+            .spawn();
+        Ok((endpoint, mem_lookup, router, gossip, repos))
+    });
 
     match init {
-        Ok((endpoint, router, gossip, repos)) => {
+        Ok((endpoint, mem_lookup, router, gossip, repos)) => {
             let addr = endpoint.addr();
             let node_id = endpoint.id().to_string();
             *guard = Some(NodeState {
                 rt,
                 endpoint,
+                mem_lookup,
                 router,
                 gossip,
                 repos,
@@ -708,6 +727,7 @@ pub fn join_room_impl(ticket_str: &str) -> String {
     let host_id = host_addr.id;
 
     let res: Result<String, String> = state.rt.block_on(async {
+        state.mem_lookup.add_endpoint_info(host_addr.clone());
         let manifest_bytes = rpc_call_bytes(
             &state.endpoint,
             host_addr.clone(),
