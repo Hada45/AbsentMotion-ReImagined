@@ -545,20 +545,39 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
     }
 
     @Synchronized
-    fun addReviewNote(repoId: String, partId: String, timeMs: Int, authorId: String, authorName: String, text: String): MepProject {
+    fun addReviewNote(
+        repoId: String,
+        partId: String,
+        timeMs: Int,
+        authorId: String,
+        authorName: String,
+        text: String,
+        pinnedTime: Boolean = true,
+    ): MepProject {
         val current = requireProject(repoId)
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) return current
         val ts = now()
         val note = MepReviewNote(
             id = "note-" + UUID.randomUUID().toString().replace("-", "").take(10),
             partId = partId,
             timeMs = timeMs.coerceAtLeast(0),
             authorId = authorId,
-            authorName = authorName.ifBlank { "Host" },
-            text = text.trim(),
+            authorName = authorName.ifBlank { "Editor" },
+            text = cleanText,
             createdAt = ts,
+            pinnedTime = pinnedTime,
         )
         val updated = current.copy(notes = listOf(note) + current.notes, updatedAt = ts)
         saveProject(updated)
+        val partLabel = current.part(partId)?.label ?: partId
+        MepPresenceHub.pushNotification(
+            repoId,
+            "${note.authorName} commented on $partLabel",
+            if (pinnedTime) "@${formatTimeMs(note.timeMs)} • $cleanText" else cleanText,
+            partId = partId,
+            now = ts,
+        )
         return updated
     }
 
@@ -570,6 +589,53 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             updatedAt = now(),
         )
         saveProject(updated)
+        return updated
+    }
+
+    @Synchronized
+    fun deleteReviewNote(repoId: String, noteId: String): MepProject {
+        val current = requireProject(repoId)
+        val updated = current.copy(
+            notes = current.notes.filterNot { it.id == noteId },
+            updatedAt = now(),
+        )
+        saveProject(updated)
+        return updated
+    }
+
+    @Synchronized
+    fun sendChatMessage(
+        repoId: String,
+        authorId: String,
+        authorName: String,
+        text: String,
+        mentionPartId: String? = null,
+    ): MepProject {
+        val current = requireProject(repoId)
+        val cleanText = text.trim()
+        if (cleanText.isEmpty()) return current
+        val ts = now()
+        val msg = MepChatMessage(
+            id = "msg-" + UUID.randomUUID().toString().replace("-", "").take(10),
+            authorId = authorId,
+            authorName = authorName.ifBlank { "Editor" },
+            isHost = authorId == current.hostId,
+            text = cleanText,
+            mentionPartId = mentionPartId,
+            createdAt = ts,
+        )
+        val updated = current.copy(
+            chat = (current.chat + msg).takeLast(200),
+            updatedAt = ts,
+        )
+        saveProject(updated)
+        MepPresenceHub.pushNotification(
+            repoId,
+            "${msg.authorName} (Chat)",
+            cleanText,
+            partId = mentionPartId,
+            now = ts,
+        )
         return updated
     }
 

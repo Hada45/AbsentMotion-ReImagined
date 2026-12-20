@@ -3657,4 +3657,11 @@
     <string name="mep_hub_paste">Paste</string>
     <string name="mep_hub_loop_part">Part Loop</string>
     <string name="mep_hub_draft_badge">MEP Draft</string>
+    <string name="mep_hub_tab_chat">Chat</string>
+    <string name="mep_hub_comments">Comments</string>
+    <string name="mep_hub_comment_hint">Write a comment for this part…</string>
+    <string name="mep_hub_chat_hint">Message MEP room…</string>
+    <string name="mep_hub_chat_empty">No messages yet. Say hi to your collab team!</string>
+    <string name="mep_hub_send">Send</string>
+    <string name="mep_hub_pin_time">Pin %1$s</string>
 </resources>

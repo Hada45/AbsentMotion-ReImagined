@@ -111,6 +111,7 @@ data class MepReviewNote(
     val text: String,
     val createdAt: Long,
     val resolved: Boolean = false,
+    val pinnedTime: Boolean = true,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -121,6 +122,7 @@ data class MepReviewNote(
         put("text", text)
         put("createdAt", createdAt)
         put("resolved", resolved)
+        put("pinnedTime", pinnedTime)
     }
 
     companion object {
@@ -133,6 +135,39 @@ data class MepReviewNote(
             text = o.optString("text", ""),
             createdAt = o.optLong("createdAt", 0L),
             resolved = o.optBoolean("resolved", false),
+            pinnedTime = o.optBoolean("pinnedTime", true),
+        )
+    }
+}
+
+data class MepChatMessage(
+    val id: String,
+    val authorId: String,
+    val authorName: String,
+    val isHost: Boolean = false,
+    val text: String,
+    val mentionPartId: String? = null,
+    val createdAt: Long,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("authorId", authorId)
+        put("authorName", authorName)
+        put("isHost", isHost)
+        put("text", text)
+        if (mentionPartId != null) put("mentionPartId", mentionPartId)
+        put("createdAt", createdAt)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): MepChatMessage = MepChatMessage(
+            id = o.getString("id"),
+            authorId = o.optString("authorId", ""),
+            authorName = o.optString("authorName", "Editor"),
+            isHost = o.optBoolean("isHost", false),
+            text = o.optString("text", ""),
+            mentionPartId = o.optString("mentionPartId", "").takeIf { it.isNotEmpty() },
+            createdAt = o.optLong("createdAt", 0L),
         )
     }
 }
@@ -223,6 +258,7 @@ data class MepProject(
     val spec: MepSpec,
     val parts: List<MepPartSlot>,
     val notes: List<MepReviewNote> = emptyList(),
+    val chat: List<MepChatMessage> = emptyList(),
     val published: Boolean = true,
     val createdAt: Long,
     val updatedAt: Long,
@@ -240,6 +276,7 @@ data class MepProject(
         put("spec", spec.toJson())
         put("parts", JSONArray().apply { parts.forEach { put(it.toJson()) } })
         put("notes", JSONArray().apply { notes.forEach { put(it.toJson()) } })
+        put("chat", JSONArray().apply { chat.forEach { put(it.toJson()) } })
         put("published", published)
         put("createdAt", createdAt)
         put("updatedAt", updatedAt)
@@ -253,6 +290,9 @@ data class MepProject(
             val notesArr = o.optJSONArray("notes") ?: JSONArray()
             val notes = ArrayList<MepReviewNote>(notesArr.length())
             for (i in 0 until notesArr.length()) notes += MepReviewNote.fromJson(notesArr.getJSONObject(i))
+            val chatArr = o.optJSONArray("chat") ?: JSONArray()
+            val chat = ArrayList<MepChatMessage>(chatArr.length())
+            for (i in 0 until chatArr.length()) chat += MepChatMessage.fromJson(chatArr.getJSONObject(i))
             return MepProject(
                 repoId = o.getString("repoId"),
                 masterProjectId = o.getString("masterProjectId"),
@@ -263,6 +303,7 @@ data class MepProject(
                 spec = MepSpec.fromJson(o.getJSONObject("spec")),
                 parts = parts.sortedBy { it.startMs },
                 notes = notes.sortedByDescending { it.createdAt },
+                chat = chat.sortedBy { it.createdAt },
                 published = o.optBoolean("published", true),
                 createdAt = o.optLong("createdAt", 0L),
                 updatedAt = o.optLong("updatedAt", 0L),

@@ -3577,4 +3577,11 @@
     <string name="mep_hub_paste">Tempel</string>
     <string name="mep_hub_loop_part">Loop Part</string>
     <string name="mep_hub_draft_badge">MEP Draft</string>
+    <string name="mep_hub_tab_chat">Chat</string>
+    <string name="mep_hub_comments">Komentar</string>
+    <string name="mep_hub_comment_hint">Tulis komentar untuk part ini…</string>
+    <string name="mep_hub_chat_hint">Tulis pesan ke ruang chat…</string>
+    <string name="mep_hub_chat_empty">Belum ada pesan. Mulai diskusi kolaborasi di sini!</string>
+    <string name="mep_hub_send">Kirim</string>
+    <string name="mep_hub_pin_time">Pin %1$s</string>
 </resources>

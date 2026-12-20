@@ -51,6 +51,7 @@ import app.absentmotion.R
 import app.absentmotion.editor.EditorState
 import app.absentmotion.export.ExportResult
 import app.absentmotion.export.formatBytes
+import app.absentmotion.mep.MepChatMessage
 import app.absentmotion.mep.MepCommit
 import app.absentmotion.mep.MepNotification
 import app.absentmotion.mep.MepPartSlot
@@ -101,9 +102,13 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
     var commitTarget by remember { mutableStateOf<MepPartSlot?>(null) }
     var commitMessage by remember { mutableStateOf("") }
     var historyTarget by remember { mutableStateOf<MepPartSlot?>(null) }
+    var commentsTarget by remember { mutableStateOf<MepPartSlot?>(null) }
+    var commentInput by remember { mutableStateOf("") }
+    var commentPinTime by remember { mutableStateOf(true) }
+    var chatInput by remember { mutableStateOf("") }
+    var chatTagPart by remember { mutableStateOf(false) }
     var durationTarget by remember { mutableStateOf<MepPartSlot?>(null) }
     var durationSecInput by remember { mutableIntStateOf(6) }
-    var noteInput by remember { mutableStateOf("") }
     var importTargetPartId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
@@ -267,6 +272,93 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
         )
     }
 
+    if (commentsTarget != null && project != null) {
+        val target = commentsTarget!!
+        val p = project!!
+        val partComments = p.notes.filter { it.partId == target.id }
+        val pinMs = state.timeMs.coerceIn(target.startMs, target.endMs)
+        AppDialog(
+            onDismissRequest = { commentsTarget = null },
+            onClose = { commentsTarget = null },
+            title = { Text("${stringResource(R.string.mep_hub_comments)} • ${target.label}") },
+            containerColor = Am.Field,
+            titleContentColor = Am.OnDark,
+            textContentColor = Am.OnDark,
+            text = {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (partComments.isEmpty()) {
+                            Text("No comments on ${target.label} yet.", color = Am.Caption, fontSize = 12.sp)
+                        } else {
+                            partComments.forEach { note ->
+                                PartCommentCard(
+                                    note = note,
+                                    onSeek = {
+                                        if (note.pinnedTime) {
+                                            state.playing = false
+                                            if (state.inGroup) state.leaveGroups()
+                                            MepSession.focusPart(state.projectId, target.id)
+                                            state.frame = state.scene.frameAt(note.timeMs)
+                                            commentsTarget = null
+                                            onDismiss()
+                                        }
+                                    },
+                                    onToggleResolve = {
+                                        project = repo.resolveReviewNote(p.repoId, note.id, !note.resolved)
+                                    },
+                                    onDelete = {
+                                        project = repo.deleteReviewNote(p.repoId, note.id)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(if (commentPinTime) Am.Accent.copy(alpha = 0.2f) else Am.PanelInset)
+                                .clickable { commentPinTime = !commentPinTime }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                "📍 " + stringResource(R.string.mep_hub_pin_time, MepRepo.formatTimeMs(pinMs)),
+                                color = if (commentPinTime) Am.Accent else Am.Caption,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(Modifier.weight(1f)) {
+                            MepTextInput(commentInput, { commentInput = it }, stringResource(R.string.mep_hub_comment_hint))
+                        }
+                        SmallPill(stringResource(R.string.mep_hub_send), accent = true) {
+                            if (commentInput.isNotBlank()) {
+                                project = repo.addReviewNote(
+                                    repoId = p.repoId,
+                                    partId = target.id,
+                                    timeMs = pinMs,
+                                    authorId = identity.editorId,
+                                    authorName = identity.displayName,
+                                    text = commentInput,
+                                    pinnedTime = commentPinTime,
+                                )
+                                commentInput = ""
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                DialogPill(stringResource(R.string.action_close), primary = true, editor = true) { commentsTarget = null }
+            },
+        )
+    }
+
     if (historyTarget != null && project != null) {
         val target = historyTarget!!
         val p = project!!
@@ -322,7 +414,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                         Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(Am.PanelInset)
-                            .clickable { activeTab = 1; MepPresenceHub.markAllRead(project!!.repoId) }
+                            .clickable { activeTab = 2; MepPresenceHub.markAllRead(project!!.repoId) }
                             .padding(horizontal = 9.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -379,17 +471,22 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         MepTabPill("${stringResource(R.string.mep_hub_tab_parts)} (${currentProject.parts.size})", activeTab == 0, Modifier.weight(1f)) { activeTab = 0 }
                         MepTabPill(
-                            stringResource(R.string.mep_hub_tab_room) + if (unreadCount > 0) " • $unreadCount" else "",
+                            stringResource(R.string.mep_hub_tab_chat) + if (currentProject.chat.isNotEmpty()) " (${currentProject.chat.size})" else "",
                             activeTab == 1,
                             Modifier.weight(1f),
+                        ) { activeTab = 1 }
+                        MepTabPill(
+                            stringResource(R.string.mep_hub_tab_room) + if (unreadCount > 0) " • $unreadCount" else "",
+                            activeTab == 2,
+                            Modifier.weight(1f),
                         ) {
-                            activeTab = 1
+                            activeTab = 2
                             MepPresenceHub.markAllRead(currentProject.repoId)
                         }
                     }
 
                     Column(
-                        Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                        Modifier.fillMaxWidth().heightIn(max = 370.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
                         if (activeTab == 0) {
@@ -423,9 +520,11 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 
                             currentProject.parts.forEach { part ->
                                 val isFocused = focusedPartId == part.id
+                                val commentCount = currentProject.notes.count { it.partId == part.id && !it.resolved }
                                 SimplePartRow(
                                     part = part,
                                     isFocused = isFocused,
+                                    commentCount = commentCount,
                                     enabled = !busy,
                                     onFocus = {
                                         if (state.inGroup) state.leaveGroups()
@@ -438,6 +537,10 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                             state.frame = state.scene.frameAt(part.startMs)
                                             onDismiss()
                                         }
+                                    },
+                                    onComments = {
+                                        commentInput = ""
+                                        commentsTarget = part
                                     },
                                     onSetDuration = {
                                         durationSecInput = (part.durationMs / 1000).coerceAtLeast(1)
@@ -553,6 +656,67 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     )
                                 }
                             }
+                        } else if (activeTab == 1) {
+                            if (currentProject.chat.isEmpty()) {
+                                Box(
+                                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Am.PanelInset).padding(16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(stringResource(R.string.mep_hub_chat_empty), color = Am.Caption, fontSize = 12.sp, textAlign = TextAlign.Center)
+                                }
+                            } else {
+                                currentProject.chat.takeLast(40).forEach { msg ->
+                                    ChatBubble(
+                                        message = msg,
+                                        isOwn = msg.authorId == identity.editorId,
+                                        partLabel = msg.mentionPartId?.let { currentProject.part(it)?.label },
+                                        onTapPart = { partId ->
+                                            val target = currentProject.part(partId) ?: return@ChatBubble
+                                            if (state.inGroup) state.leaveGroups()
+                                            MepSession.focusPart(state.projectId, target.id)
+                                            state.playing = false
+                                            state.frame = state.scene.frameAt(target.startMs)
+                                            onDismiss()
+                                        },
+                                    )
+                                }
+                            }
+                            if (activePart != null) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(if (chatTagPart) Am.Accent.copy(alpha = 0.22f) else Am.PanelInset)
+                                            .clickable { chatTagPart = !chatTagPart }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            "@${activePart.label}",
+                                            color = if (chatTagPart) Am.Accent else Am.Caption,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(Modifier.weight(1f)) {
+                                    MepTextInput(chatInput, { chatInput = it }, stringResource(R.string.mep_hub_chat_hint))
+                                }
+                                SmallPill(stringResource(R.string.mep_hub_send), accent = true) {
+                                    if (chatInput.isNotBlank()) {
+                                        project = repo.sendChatMessage(
+                                            repoId = currentProject.repoId,
+                                            authorId = identity.editorId,
+                                            authorName = identity.displayName,
+                                            text = chatInput,
+                                            mentionPartId = if (chatTagPart) activePart?.id else null,
+                                        )
+                                        chatInput = ""
+                                        chatTagPart = false
+                                    }
+                                }
+                            }
                         } else {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Box(Modifier.weight(1f)) {
@@ -566,23 +730,6 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 
                             Text(stringResource(R.string.mep_hub_online_editors), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             peers.forEach { peer -> PeerRow(peer, currentProject) }
-
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text(stringResource(R.string.mep_hub_notifications), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                if (notifications.any { it.unread }) {
-                                    Text(
-                                        stringResource(R.string.mep_hub_mark_read),
-                                        color = Am.Accent,
-                                        fontSize = 11.sp,
-                                        modifier = Modifier.clickable { MepPresenceHub.markAllRead(currentProject.repoId) },
-                                    )
-                                }
-                            }
-                            if (notifications.isEmpty()) {
-                                Text("No notifications yet.", color = Am.Caption, fontSize = 11.sp)
-                            } else {
-                                notifications.take(6).forEach { NotificationRow(it) }
-                            }
 
                             Row(
                                 Modifier
@@ -622,31 +769,21 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                 )
                             }
 
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Box(Modifier.weight(1f)) {
-                                    MepTextInput(noteInput, { noteInput = it }, stringResource(R.string.mep_hub_add_note_hint))
-                                }
-                                SmallPill("Add", accent = true) {
-                                    if (noteInput.isNotBlank()) {
-                                        val pId = currentProject.parts.firstOrNull { state.timeMs in it.startMs..it.endMs }?.id
-                                            ?: currentProject.parts.firstOrNull()?.id ?: "part-01"
-                                        project = repo.addReviewNote(currentProject.repoId, pId, state.timeMs, identity.editorId, identity.displayName, noteInput)
-                                        noteInput = ""
-                                    }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(stringResource(R.string.mep_hub_notifications), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                if (notifications.any { it.unread }) {
+                                    Text(
+                                        stringResource(R.string.mep_hub_mark_read),
+                                        color = Am.Accent,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.clickable { MepPresenceHub.markAllRead(currentProject.repoId) },
+                                    )
                                 }
                             }
-                            currentProject.notes.take(8).forEach { note ->
-                                ReviewNoteRow(
-                                    note = note,
-                                    partLabel = currentProject.part(note.partId)?.label ?: note.partId,
-                                    onSeek = {
-                                        state.playing = false
-                                        if (state.inGroup) state.leaveGroups()
-                                        state.frame = state.scene.frameAt(note.timeMs)
-                                        onDismiss()
-                                    },
-                                    onToggleResolve = { project = repo.resolveReviewNote(currentProject.repoId, note.id, !note.resolved) },
-                                )
+                            if (notifications.isEmpty()) {
+                                Text("No notifications yet.", color = Am.Caption, fontSize = 11.sp)
+                            } else {
+                                notifications.take(6).forEach { NotificationRow(it) }
                             }
                         }
                     }
@@ -675,8 +812,10 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 private fun SimplePartRow(
     part: MepPartSlot,
     isFocused: Boolean,
+    commentCount: Int,
     enabled: Boolean,
     onFocus: () -> Unit,
+    onComments: () -> Unit,
     onSetDuration: () -> Unit,
     onCommit: () -> Unit,
     onHistory: () -> Unit,
@@ -705,7 +844,20 @@ private fun SimplePartRow(
     ) {
         Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
         Column(Modifier.weight(1f)) {
-            Text(part.label, color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(part.label, color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (commentCount > 0) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(StatusClaimed.copy(alpha = 0.18f))
+                            .clickable(enabled = enabled, onClick = onComments)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text("💬 $commentCount", color = StatusClaimed, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
             Text(
                 buildString {
                     append(MepRepo.formatTimeRange(part.startMs, part.endMs))
@@ -740,6 +892,7 @@ private fun SimplePartRow(
                 onDismissRequest = { menuOpen = false },
                 containerColor = Am.Button,
             ) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_comments) + if (commentCount > 0) " ($commentCount)" else "", color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onComments() })
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_set_duration), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onSetDuration() })
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_commit), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onCommit() })
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_history), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onHistory() })
@@ -858,17 +1011,80 @@ private fun NotificationRow(notif: MepNotification) {
 }
 
 @Composable
-private fun ReviewNoteRow(note: MepReviewNote, partLabel: String, onSeek: () -> Unit, onToggleResolve: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).clickable(onClick = onSeek).padding(9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+private fun PartCommentCard(note: MepReviewNote, onSeek: () -> Unit, onToggleResolve: () -> Unit, onDelete: () -> Unit) {
+    val timeText = remember(note.createdAt) { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(note.createdAt)) }
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Column(Modifier.weight(1f)) {
-            Text("${MepRepo.formatTimeMs(note.timeMs)} • $partLabel", color = if (note.resolved) Am.Caption else Am.Accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-            Text(note.text, color = if (note.resolved) Am.Caption else Am.OnDark, fontSize = 12.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(note.authorName, color = Am.OnDark, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                if (note.pinnedTime) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(StatusClaimed.copy(alpha = 0.2f))
+                            .clickable(onClick = onSeek)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text("@${MepRepo.formatTimeMs(note.timeMs)}", color = StatusClaimed, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Text(timeText, color = Am.Caption, fontSize = 10.sp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (note.resolved) "✓" else "Resolve",
+                    color = if (note.resolved) StatusApproved else Am.Accent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable(onClick = onToggleResolve),
+                )
+                Text("×", color = Am.Caption, fontSize = 13.sp, modifier = Modifier.clickable(onClick = onDelete))
+            }
         }
-        SmallPill(if (note.resolved) "Done" else "Resolve", accent = !note.resolved, onClick = onToggleResolve)
+        Text(note.text, color = if (note.resolved) Am.Caption else Am.OnDark, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun ChatBubble(message: MepChatMessage, isOwn: Boolean, partLabel: String?, onTapPart: (String) -> Unit) {
+    val timeText = remember(message.createdAt) { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.createdAt)) }
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = if (isOwn) Arrangement.End else Arrangement.Start,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth(0.84f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (isOwn) Am.Accent.copy(alpha = 0.2f) else Am.PanelInset)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(message.authorName, color = if (isOwn) Am.Accent else Am.OnDark, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    if (message.isHost) {
+                        Text("HOST", color = Am.Accent, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Text(timeText, color = Am.Caption, fontSize = 9.sp)
+            }
+            if (partLabel != null && message.mentionPartId != null) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Am.Accent.copy(alpha = 0.2f))
+                        .clickable { onTapPart(message.mentionPartId) }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text("@$partLabel", color = Am.Accent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Text(message.text, color = Am.OnDark, fontSize = 12.sp, lineHeight = 16.sp)
+        }
     }
 }
 

@@ -283,4 +283,28 @@ class MepRepoTest {
         assertEquals("Part 1", merged.parts[0].label)
         assertEquals("Part 2", merged.parts[1].label)
     }
+
+    @Test
+    fun partCommentsAndRoomChatPersist() {
+        val repo = MepRepo(temp.newFolder("mep-chat"))
+        val ranges = MepRepo.rangesFromDurationsSec(listOf(6, 6))
+        val project = repo.createFromProject("p900", emptyScene(totalTime = 12_000), hostName = "Hada", partRanges = ranges)
+
+        val commented = repo.addReviewNote(project.repoId, "part-02", 7_500, "ed2", "Rina", "Transisi masuk mantap!", pinnedTime = true)
+        assertEquals(1, commented.notes.size)
+        assertEquals("part-02", commented.notes.first().partId)
+        assertTrue(commented.notes.first().pinnedTime)
+
+        val chatted = repo.sendChatMessage(project.repoId, project.hostId, "Hada", "Gas part 2 ya!", mentionPartId = "part-02")
+        assertEquals(1, chatted.chat.size)
+        assertTrue(chatted.chat.first().isHost)
+        assertEquals("part-02", chatted.chat.first().mentionPartId)
+
+        val reloaded = repo.load(project.repoId)!!
+        assertEquals(1, reloaded.notes.size)
+        assertEquals(1, reloaded.chat.size)
+
+        val deleted = repo.deleteReviewNote(project.repoId, reloaded.notes.first().id)
+        assertEquals(0, deleted.notes.size)
+    }
 }

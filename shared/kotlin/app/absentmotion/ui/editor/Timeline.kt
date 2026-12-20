@@ -2363,6 +2363,12 @@ private fun DrawScope.drawMepPartsOverlay(
     val height = (size.height - top).coerceAtLeast(0f)
     if (height <= 0f) return
     val active = app.absentmotion.mep.MepSession.activePart(view.state.projectId)
+    val lineW = 1.dp.toPx()
+    val accentW = 1.5.dp.toPx()
+    val padX = 5.dp.toPx()
+    val padY = 1.5.dp.toPx()
+    val chipRadius = 4.dp.toPx()
+
     clipRect(left = leftBound, top = top, right = size.width, bottom = size.height) {
         if (active != null) {
             val activeStartX = time.x(active.startMs.toFloat()).coerceIn(leftBound, size.width)
@@ -2375,11 +2381,6 @@ private fun DrawScope.drawMepPartsOverlay(
                 drawRect(dimColor, Offset(activeEndX, top), Size(size.width - activeEndX, height))
             }
         }
-        val lineW = 1.dp.toPx()
-        val accentW = 1.5.dp.toPx()
-        val padX = 5.dp.toPx()
-        val padY = 1.5.dp.toPx()
-        val chipRadius = 4.dp.toPx()
         for (part in mep.parts) {
             val isFocused = active?.id == part.id
             val isSetup = !mep.published
@@ -2398,20 +2399,40 @@ private fun DrawScope.drawMepPartsOverlay(
             if (ex in leftBound..size.width) {
                 drawLine(borderCol, Offset(ex, top), Offset(ex, size.height), stroke)
             }
-            val labelX = max(sx + 4.dp.toPx(), leftBound + 4.dp.toPx())
+        }
+    }
+
+    clipRect(left = leftBound, top = 0f, right = size.width, bottom = top) {
+        for (part in mep.parts) {
+            val isFocused = active?.id == part.id
+            val sx = time.x(part.startMs.toFloat())
+            val ex = time.x(part.endMs.toFloat())
+            if (ex < leftBound - 20f || sx > size.width + 20f) continue
+            val labelX = max(sx + 4.dp.toPx(), leftBound + 6.dp.toPx())
             if (ex - labelX >= 28.dp.toPx()) {
                 val style = styles.ruler.copy(
-                    color = if (isFocused) Am.OnAccent else Am.OnDark.copy(alpha = if (active == null) 0.72f else 0.45f),
+                    color = if (isFocused) Am.OnAccent else Am.OnDark.copy(alpha = if (active == null) 0.78f else 0.48f),
                     fontSize = 9.5.sp,
                 )
                 val layout = measurer.measure(part.label, style, maxLines = 1)
                 val w = layout.size.width + padX * 2
                 val h = layout.size.height + padY * 2
                 if (labelX + w <= ex - 2.dp.toPx()) {
-                    val bg = if (isFocused) Am.Accent.copy(alpha = 0.9f) else Am.Field.copy(alpha = if (active == null) 0.78f else 0.55f)
-                    drawRoundRect(bg, Offset(labelX, top + 3.dp.toPx()), Size(w, h), CornerRadius(chipRadius))
-                    drawText(layout, topLeft = Offset(labelX + padX, top + 3.dp.toPx() + padY))
+                    val chipY = if (desktop) (top - h - 2.dp.toPx()).coerceAtLeast(2.dp.toPx())
+                    else (top - h - 4.dp.toPx()).coerceAtLeast(18.dp.toPx())
+                    val bg = if (isFocused) Am.Accent.copy(alpha = 0.92f) else Am.Field.copy(alpha = if (active == null) 0.82f else 0.58f)
+                    drawRoundRect(bg, Offset(labelX, chipY), Size(w, h), CornerRadius(chipRadius))
+                    drawText(layout, topLeft = Offset(labelX + padX, chipY + padY))
                 }
+            }
+        }
+        val pinRadius = 2.6.dp.toPx()
+        val pinY = (top - pinRadius - 1.dp.toPx()).coerceAtLeast(pinRadius)
+        for (note in mep.notes) {
+            if (!note.pinnedTime || note.resolved) continue
+            val nx = time.x(note.timeMs.toFloat())
+            if (nx in leftBound..size.width) {
+                drawCircle(Color(0xFF38BDF8), pinRadius, Offset(nx, pinY))
             }
         }
     }
