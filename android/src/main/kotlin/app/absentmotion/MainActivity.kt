@@ -224,6 +224,7 @@ class MainActivity : ComponentActivity() {
         app.absentmotion.i18n.keepLegacyLanguage(this)
         app.absentmotion.i18n.AppText.install(this)
         app.absentmotion.platform.MobileData.install(this)
+        app.absentmotion.mep.MepP2pNative.initAndroidContext(applicationContext)
         app.absentmotion.desk.ShortcutPlatform.prefs = getSharedPreferences("desk", MODE_PRIVATE)
         app.absentmotion.desk.DeskShortcuts.reload()
         app.absentmotion.media.MediaBackend.ffampReaders = app.absentmotion.ffamp.FfampMedia

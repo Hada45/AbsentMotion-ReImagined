@@ -16,9 +16,10 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use iroh_gossip::{Event as GossipEvent, Gossip, GossipSender, TopicId};
-use jni::objects::{JClass, JString};
+use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -832,6 +833,62 @@ fn to_jstr(env: &mut JNIEnv, s: &str) -> jstring {
         .unwrap_or(std::ptr::null_mut())
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_CTX_GLOBAL: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
+
+fn catch_json<F: FnOnce() -> String>(f: F) -> String {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(s) => s,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "native panic".to_string()
+            };
+            serde_json::json!({"ok": false, "error": msg}).to_string()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativeInitAndroidContext(
+    env: JNIEnv,
+    _cls: JClass,
+    context: JObject,
+) -> jboolean {
+    #[cfg(target_os = "android")]
+    {
+        if ANDROID_CTX_GLOBAL.get().is_some() {
+            return JNI_TRUE;
+        }
+        if context.is_null() {
+            return JNI_FALSE;
+        }
+        let vm_ptr = match env.get_java_vm() {
+            Ok(vm) => vm.get_java_vm_pointer(),
+            Err(_) => return JNI_FALSE,
+        };
+        let global = match env.new_global_ref(context) {
+            Ok(g) => g,
+            Err(_) => return JNI_FALSE,
+        };
+        let ctx_ptr = global.as_raw();
+        if ANDROID_CTX_GLOBAL.set(global).is_ok() {
+            unsafe {
+                ndk_context::initialize_android_context(vm_ptr.cast(), ctx_ptr.cast());
+            }
+        }
+        JNI_TRUE
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (env, context);
+        JNI_TRUE
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativeStartNode(
     mut env: JNIEnv,
@@ -839,7 +896,7 @@ pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativeStartNode(
     storage_dir: JString,
 ) -> jstring {
     let dir = jstr(&mut env, storage_dir);
-    let out = start_node_impl(&dir);
+    let out = catch_json(|| start_node_impl(&dir));
     to_jstr(&mut env, &out)
 }
 
@@ -854,7 +911,7 @@ pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativeRegisterLoca
     let id = jstr(&mut env, repo_id);
     let dir = jstr(&mut env, repo_dir);
     let sec = jstr(&mut env, secret_hex);
-    if register_repo_impl(&id, &dir, &sec) {
+    if catch_unwind(AssertUnwindSafe(|| register_repo_impl(&id, &dir, &sec))).unwrap_or(false) {
         JNI_TRUE
     } else {
         JNI_FALSE
@@ -872,7 +929,7 @@ pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativeCreateRoomTi
     let id = jstr(&mut env, repo_id);
     let code = jstr(&mut env, short_code);
     let sec = jstr(&mut env, secret_hex);
-    let out = create_room_ticket_impl(&id, &code, &sec);
+    let out = catch_json(|| create_room_ticket_impl(&id, &code, &sec));
     to_jstr(&mut env, &out)
 }
 
@@ -883,7 +940,7 @@ pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativeJoinRoom(
     ticket: JString,
 ) -> jstring {
     let t = jstr(&mut env, ticket);
-    let out = join_room_impl(&t);
+    let out = catch_json(|| join_room_impl(&t));
     to_jstr(&mut env, &out)
 }
 
@@ -896,7 +953,7 @@ pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativeBroadcast(
 ) -> jboolean {
     let sec = jstr(&mut env, secret_hex);
     let payload = jstr(&mut env, payload_json);
-    if broadcast_impl(&sec, &payload) {
+    if catch_unwind(AssertUnwindSafe(|| broadcast_impl(&sec, &payload))).unwrap_or(false) {
         JNI_TRUE
     } else {
         JNI_FALSE
@@ -918,7 +975,7 @@ pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativeFetchBlob(
     let id = jstr(&mut env, repo_id);
     let h = jstr(&mut env, sha256);
     let dst = jstr(&mut env, dest_path);
-    let out = fetch_blob_impl(&addr, &sec, &id, &h, &dst);
+    let out = catch_json(|| fetch_blob_impl(&addr, &sec, &id, &h, &dst));
     to_jstr(&mut env, &out)
 }
 
@@ -929,7 +986,7 @@ pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativePollEvent(
     timeout_ms: jint,
 ) -> jstring {
     let ms = timeout_ms.max(10) as u64;
-    match poll_event_impl(ms) {
+    match catch_unwind(AssertUnwindSafe(|| poll_event_impl(ms))).ok().flatten() {
         Some(ev) => to_jstr(&mut env, &ev),
         None => std::ptr::null_mut(),
     }
@@ -940,5 +997,5 @@ pub extern "system" fn Java_app_absentmotion_mep_MepP2pNative_nativeStopNode(
     _env: JNIEnv,
     _cls: JClass,
 ) {
-    stop_node_impl();
+    let _ = catch_unwind(AssertUnwindSafe(stop_node_impl));
 }

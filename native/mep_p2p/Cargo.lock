@@ -1692,6 +1692,7 @@ dependencies = [
  "iroh",
  "iroh-gossip",
  "jni 0.21.1",
+ "ndk-context",
  "rand 0.8.8",
  "serde",
  "serde_json",

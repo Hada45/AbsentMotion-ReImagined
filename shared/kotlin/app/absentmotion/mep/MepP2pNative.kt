@@ -6,6 +6,14 @@ object MepP2pNative {
         true
     }.getOrDefault(false)
 
+    fun initAndroidContext(context: Any) {
+        if (!available) return
+        runCatching { nativeInitAndroidContext(context) }
+    }
+
+    @JvmStatic
+    external fun nativeInitAndroidContext(context: Any): Boolean
+
     @JvmStatic
     external fun nativeStartNode(storageDir: String): String
 
