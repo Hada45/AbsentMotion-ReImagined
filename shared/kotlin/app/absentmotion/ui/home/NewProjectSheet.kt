@@ -169,8 +169,9 @@ internal class Form(saved: NewProjectChoice, val titles: List<String>, val names
     var collabJoin by mutableStateOf(false)
     var editorName by mutableStateOf("Host")
     var joinRoomCode by mutableStateOf("")
-    var joinPartNumber by mutableIntStateOf(1)
-    var partDurationsSec = androidx.compose.runtime.mutableStateListOf(6, 6, 6, 6)
+    var joinCheckedRoom by mutableStateOf<app.absentmotion.mep.MepProject?>(null)
+    var joinNotFound by mutableStateOf(false)
+    var joinSelectedPartId by mutableStateOf<String?>(null)
     var name by mutableStateOf(names.of(initialElement, titles))
     var aspect by mutableStateOf(saved.aspect)
     var resolution by mutableIntStateOf(saved.resolution)
@@ -334,6 +335,23 @@ fun NewProjectSheet(
     val card = app.absentmotion.ui.editor.LocalTablet.current
     val create: () -> Unit = create@{
         if (creating) return@create
+        if (form.collab && form.collabJoin && form.joinCheckedRoom == null) {
+            val code = app.absentmotion.mep.MepRepo.normalizeRoomCode(form.joinRoomCode)
+            if (code.isEmpty()) {
+                Toast.makeText(context, "Enter Room Code", Toast.LENGTH_SHORT).show()
+                return@create
+            }
+            val found = repo.findByRoomCode(code)
+            if (found == null) {
+                form.joinNotFound = true
+            } else {
+                form.joinNotFound = false
+                form.joinCheckedRoom = found
+                form.joinSelectedPartId = found.parts.firstOrNull { it.status == app.absentmotion.mep.MepPartStatus.Open }?.id
+                    ?: found.parts.firstOrNull()?.id
+            }
+            return@create
+        }
         creating = true
         settings.newProject = form.choice()
         scope.launch {
@@ -342,50 +360,22 @@ fun NewProjectSheet(
                     if (!form.collab) {
                         store.create(form.scene())
                     } else if (form.collabJoin) {
-                        val code = app.absentmotion.mep.MepRepo.normalizeRoomCode(form.joinRoomCode)
-                        require(code.isNotEmpty()) { "Enter Room Code" }
+                        val room = form.joinCheckedRoom ?: error("Room not selected")
+                        val partId = form.joinSelectedPartId ?: room.parts.firstOrNull()?.id ?: error("No part available")
                         val idInfo = repo.setDisplayName(form.editorName)
-                        val existing = repo.findByRoomCode(code)
-                        if (existing != null) {
-                            val chosen = existing.parts.getOrNull((form.joinPartNumber - 1).coerceIn(0, existing.parts.lastIndex))
-                                ?: existing.parts.first()
-                            repo.claimPart(existing.repoId, chosen.id, idInfo.editorId, idInfo.displayName)
-                            app.absentmotion.mep.MepSession.focusPart(existing.masterProjectId, chosen.id)
-                            existing.masterProjectId
-                        } else {
-                            val partCount = maxOf(form.joinPartNumber, 6)
-                            val ranges = app.absentmotion.mep.MepRepo.rangesFromDurationsSec(List(partCount) { 6 })
-                            val totalMs = ranges.last().second
-                            val base = form.scene()
-                            val scene = Scene(base.node.with("title", "MEP $code").with("totalTime", "$totalMs"))
-                                .withBookmarks(ranges.map { it.first })
-                            val projectId = store.create(scene)
-                            val mep = repo.createFromProject(
-                                masterProjectId = projectId,
-                                scene = scene,
-                                hostName = idInfo.displayName,
-                                partRanges = ranges,
-                                customRoomCode = code,
-                            )
-                            val targetPart = mep.parts.getOrNull(form.joinPartNumber - 1) ?: mep.parts.first()
-                            repo.claimPart(mep.repoId, targetPart.id, idInfo.editorId, idInfo.displayName)
-                            app.absentmotion.mep.MepSession.focusPart(projectId, targetPart.id)
-                            projectId
-                        }
+                        repo.claimPart(room.repoId, partId, idInfo.editorId, idInfo.displayName)
+                        app.absentmotion.mep.MepSession.focusPart(room.masterProjectId, partId)
+                        room.masterProjectId
                     } else {
                         val idInfo = repo.setDisplayName(form.editorName)
-                        val durations = form.partDurationsSec.toList().ifEmpty { listOf(6, 6, 6, 6) }
-                        val ranges = app.absentmotion.mep.MepRepo.rangesFromDurationsSec(durations)
-                        val totalMs = ranges.last().second
-                        val base = form.scene()
-                        val scene = Scene(base.node.with("totalTime", "$totalMs"))
-                            .withBookmarks(ranges.map { it.first })
+                        val scene = form.scene()
                         val projectId = store.create(scene)
                         repo.createFromProject(
                             masterProjectId = projectId,
                             scene = scene,
                             hostName = idInfo.displayName,
-                            partRanges = ranges,
+                            partRanges = emptyList(),
+                            published = false,
                         )
                         app.absentmotion.mep.MepSession.focusPart(projectId, null)
                         projectId
@@ -442,7 +432,12 @@ private fun SheetBody(form: Form, settings: AppSettings, repo: app.absentmotion.
         else ProjectFields(form, settings, repo, card)
         Spacer(Modifier.height(12.dp))
         val ctaLabel = when {
-            form.collab && form.collabJoin -> stringResource(R.string.newproject_join_mep_room)
+            form.collab && form.collabJoin && form.joinCheckedRoom == null -> stringResource(R.string.mep_hub_find_room)
+            form.collab && form.collabJoin -> {
+                val chosen = form.joinCheckedRoom?.parts?.firstOrNull { it.id == form.joinSelectedPartId }
+                if (chosen != null) "${stringResource(R.string.newproject_join_mep_room)} • ${chosen.label}"
+                else stringResource(R.string.newproject_join_mep_room)
+            }
             form.collab -> stringResource(R.string.newproject_create_mep_room)
             form.element -> stringResource(R.string.newproject_create_asset)
             else -> stringResource(R.string.newproject_create_project)
@@ -472,7 +467,7 @@ private fun ColumnScope.ProjectFields(form: Form, settings: AppSettings, repo: a
         CollabModeToggle(form)
         Spacer(Modifier.height(18.dp))
         if (form.collabJoin) {
-            CollabJoinFields(form, repo)
+            CollabJoinFields(form)
         } else {
             NameField(form)
             Spacer(Modifier.height(12.dp))
@@ -483,8 +478,14 @@ private fun ColumnScope.ProjectFields(form: Form, settings: AppSettings, repo: a
             SizeRow(form)
             Spacer(Modifier.height(12.dp))
             FormRow(stringResource(R.string.newproject_frame_rate)) { FrameRateField(form) }
-            Spacer(Modifier.height(16.dp))
-            CollabHostPartsBuilder(form)
+            Spacer(Modifier.height(12.dp))
+            FormRow(stringResource(R.string.newproject_background)) { BackgroundField(form) }
+            Spacer(Modifier.height(12.dp))
+            Box(
+                Modifier.padding(horizontal = 32.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Am.Card).padding(10.dp),
+            ) {
+                Text(stringResource(R.string.mep_hub_host_timeline_hint), color = DimText, fontSize = 11.sp, lineHeight = 15.sp)
+            }
             Spacer(Modifier.height(8.dp))
         }
         return
@@ -613,117 +614,96 @@ private fun CollabSimpleField(label: String, value: String, onValueChange: (Stri
 }
 
 @Composable
-private fun CollabHostPartsBuilder(form: Form) {
-    val totalSec = form.partDurationsSec.sum()
-    Column(Modifier.padding(horizontal = 32.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Parts (${form.partDurationsSec.size}) • ${app.absentmotion.mep.MepRepo.formatTimeMs(totalSec * 1000)}", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Am.Card)
-                    .clickable { if (form.partDurationsSec.size < 24) form.partDurationsSec.add(form.partDurationsSec.lastOrNull() ?: 6) }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-            ) {
-                Text(stringResource(R.string.mep_hub_add_part), color = Am.Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            }
-        }
-        var cursorSec = 0
-        form.partDurationsSec.forEachIndexed { idx, sec ->
-            val startSec = cursorSec
-            val endSec = startSec + sec
-            cursorSec = endSec
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Am.Card)
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Part ${idx + 1}", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Text("${app.absentmotion.mep.MepRepo.formatTimeRange(startSec * 1000, endSec * 1000)}", color = DimText, fontSize = 11.sp)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(
-                        Modifier
-                            .size(26.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Am.SheetBg)
-                            .clickable { if (sec > 1) form.partDurationsSec[idx] = sec - 1 },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("−", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Text("${sec}s", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.widthIn(min = 28.dp), textAlign = TextAlign.Center)
-                    Box(
-                        Modifier
-                            .size(26.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Am.SheetBg)
-                            .clickable { if (sec < 120) form.partDurationsSec[idx] = sec + 1 },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("+", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                    }
-                    if (form.partDurationsSec.size > 1) {
-                        Box(
-                            Modifier
-                                .size(26.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable { form.partDurationsSec.removeAt(idx) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text("×", color = DimText, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CollabJoinFields(form: Form, repo: app.absentmotion.mep.MepRepo) {
-    val matched = remember(form.joinRoomCode) { repo.findByRoomCode(form.joinRoomCode) }
-    val partCount = matched?.parts?.size ?: 12
+private fun CollabJoinFields(form: Form) {
+    val room = form.joinCheckedRoom
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        CollabSimpleField(
-            label = stringResource(R.string.mep_hub_room_code_label),
-            value = form.joinRoomCode,
-            onValueChange = { form.joinRoomCode = it.uppercase() },
-            placeholder = "AM-MEP-XXXX-XXXX",
-        )
-        CollabSimpleField(
-            label = stringResource(R.string.mep_hub_display_name),
-            value = form.editorName,
-            onValueChange = { form.editorName = it },
-            placeholder = "Editor",
-        )
-        Column(Modifier.padding(horizontal = 32.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.mep_hub_your_part), color = DimText, fontSize = 12.sp)
-                if (matched != null) {
-                    Text("${matched.title} (${matched.parts.size} parts)", color = Am.Accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        if (room == null) {
+            CollabSimpleField(
+                label = stringResource(R.string.mep_hub_room_code_label),
+                value = form.joinRoomCode,
+                onValueChange = { form.joinRoomCode = it.uppercase(); form.joinNotFound = false },
+                placeholder = "AM-MEP-XXXX-XXXX",
+            )
+            CollabSimpleField(
+                label = stringResource(R.string.mep_hub_display_name),
+                value = form.editorName,
+                onValueChange = { form.editorName = it },
+                placeholder = "Editor",
+            )
+            if (form.joinNotFound) {
+                Box(
+                    Modifier.padding(horizontal = 32.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color(0x28EF4444)).padding(10.dp),
+                ) {
+                    Text(stringResource(R.string.mep_hub_room_not_found), color = Color(0xFFFCA5A5), fontSize = 11.sp, lineHeight = 15.sp)
                 }
             }
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                for (num in 1..partCount) {
-                    val picked = form.joinPartNumber == num
-                    val label = matched?.parts?.getOrNull(num - 1)?.label ?: "Part $num"
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (picked) Am.Accent else Am.Card)
-                            .clickable { form.joinPartNumber = num }
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                    ) {
-                        Text(label, color = if (picked) Am.OnAccent else Am.Navy, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        } else {
+            Column(Modifier.padding(horizontal = 32.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "← ${room.roomCode}",
+                        color = Am.Accent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            form.joinCheckedRoom = null
+                            form.joinSelectedPartId = null
+                        },
+                    )
+                    Text(
+                        "${room.spec.width}×${room.spec.height} • ${room.spec.fps}fps 🔒",
+                        color = DimText,
+                        fontSize = 11.sp,
+                    )
+                }
+                Box(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Am.Card).padding(12.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(room.title, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            buildString {
+                                append("Host: ${room.hostName}")
+                                room.spec.masterAudioName?.let { append(" • ").append(it) }
+                            },
+                            color = DimText,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                Text(stringResource(R.string.mep_hub_available_parts) + " (${room.parts.size})", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                if (room.parts.isEmpty()) {
+                    Text("Host hasn't cut any parts yet.", color = DimText, fontSize = 12.sp)
+                } else {
+                    room.parts.forEach { part ->
+                        val selected = form.joinSelectedPartId == part.id
+                        val open = part.status == app.absentmotion.mep.MepPartStatus.Open
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) Am.Accent.copy(alpha = 0.16f) else Am.Card)
+                                .border(1.dp, if (selected) Am.Accent else Color.Transparent, RoundedCornerShape(10.dp))
+                                .clickable { form.joinSelectedPartId = part.id }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(part.label, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "${app.absentmotion.mep.MepRepo.formatTimeRange(part.startMs, part.endMs)} (${(part.durationMs / 1000).coerceAtLeast(1)}s)",
+                                    color = DimText,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Text(
+                                if (open) "Open" else (part.assigneeName ?: part.status.name),
+                                color = if (open) Color(0xFF22C55E) else DimText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
                     }
                 }
             }

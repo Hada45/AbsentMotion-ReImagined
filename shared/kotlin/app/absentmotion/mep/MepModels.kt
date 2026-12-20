@@ -223,6 +223,7 @@ data class MepProject(
     val spec: MepSpec,
     val parts: List<MepPartSlot>,
     val notes: List<MepReviewNote> = emptyList(),
+    val published: Boolean = true,
     val createdAt: Long,
     val updatedAt: Long,
 ) {
@@ -239,6 +240,7 @@ data class MepProject(
         put("spec", spec.toJson())
         put("parts", JSONArray().apply { parts.forEach { put(it.toJson()) } })
         put("notes", JSONArray().apply { notes.forEach { put(it.toJson()) } })
+        put("published", published)
         put("createdAt", createdAt)
         put("updatedAt", updatedAt)
     }
@@ -261,6 +263,7 @@ data class MepProject(
                 spec = MepSpec.fromJson(o.getJSONObject("spec")),
                 parts = parts.sortedBy { it.startMs },
                 notes = notes.sortedByDescending { it.createdAt },
+                published = o.optBoolean("published", true),
                 createdAt = o.optLong("createdAt", 0L),
                 updatedAt = o.optLong("updatedAt", 0L),
             )

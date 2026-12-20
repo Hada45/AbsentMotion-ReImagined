@@ -3645,4 +3645,12 @@
     <string name="mep_hub_set_duration">Set duration</string>
     <string name="mep_hub_room_code_label">Room Code</string>
     <string name="mep_hub_your_part">Your Part</string>
+    <string name="mep_hub_find_room">FIND ROOM</string>
+    <string name="mep_hub_cut_part">Cut Part</string>
+    <string name="mep_hub_from_clips">From Clips</string>
+    <string name="mep_hub_publish_room">Publish</string>
+    <string name="mep_hub_edit_cuts">Edit Part Cuts on Timeline</string>
+    <string name="mep_hub_available_parts">Available Parts</string>
+    <string name="mep_hub_room_not_found">Room code not found on this device. Make sure the Host has created it (P2P cross-device sync arrives in Phase 2).</string>
+    <string name="mep_hub_host_timeline_hint">Next, you will enter the timeline to add your song or video and cut exact Part boundaries.</string>
 </resources>

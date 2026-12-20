@@ -228,4 +228,42 @@ class MepRepoTest {
         assertEquals(10_000 to 16_000, resized.parts[1].startMs to resized.parts[1].endMs)
         assertEquals(16_000 to 23_000, resized.parts[2].startMs to resized.parts[2].endMs)
     }
+
+    @Test
+    fun hostTimelineCutterAndPartsFromAudioClips() {
+        val repo = MepRepo(temp.newFolder("mep-cut"))
+        val base = emptyScene(totalTime = 20_000)
+        val draft = repo.createFromProject("p700", base, hostName = "Hada", partRanges = emptyList(), published = false)
+        assertFalse(draft.published)
+        assertEquals(0, draft.parts.size)
+
+        val cut1 = repo.cutPartAt(draft.repoId, 5_000, 20_000)
+        assertEquals(2, cut1.parts.size)
+        assertEquals(0 to 5_000, cut1.parts[0].startMs to cut1.parts[0].endMs)
+        assertEquals(5_000 to 20_000, cut1.parts[1].startMs to cut1.parts[1].endMs)
+
+        val cut2 = repo.cutPartAt(draft.repoId, 12_000, 20_000)
+        assertEquals(3, cut2.parts.size)
+        assertEquals(5_000 to 12_000, cut2.parts[1].startMs to cut2.parts[1].endMs)
+        assertEquals(12_000 to 20_000, cut2.parts[2].startMs to cut2.parts[2].endMs)
+
+        val undone = repo.undoLastCut(draft.repoId)
+        assertEquals(2, undone.parts.size)
+        assertEquals(5_000 to 20_000, undone.parts[1].startMs to undone.parts[1].endMs)
+
+        val audioScene = base
+            .add(Layer(XmlNode("audio", linkedMapOf("id" to "1", "label" to "Song.mp3", "startTime" to "0", "endTime" to "4200"))))
+            .add(Layer(XmlNode("audio", linkedMapOf("id" to "2", "label" to "Song.mp3", "startTime" to "4200", "endTime" to "10500"))))
+            .add(Layer(XmlNode("audio", linkedMapOf("id" to "3", "label" to "Song.mp3", "startTime" to "10500", "endTime" to "18000"))))
+        val fromClips = repo.partsFromTimeline(draft.repoId, audioScene)
+        assertEquals(3, fromClips.parts.size)
+        assertEquals(0 to 4_200, fromClips.parts[0].startMs to fromClips.parts[0].endMs)
+        assertEquals(4_200 to 10_500, fromClips.parts[1].startMs to fromClips.parts[1].endMs)
+        assertEquals(10_500 to 18_000, fromClips.parts[2].startMs to fromClips.parts[2].endMs)
+        assertEquals("Song.mp3", fromClips.spec.masterAudioName)
+
+        val published = repo.setPublished(draft.repoId, true, audioScene)
+        assertTrue(published.published)
+        assertEquals(3, published.parts.size)
+    }
 }

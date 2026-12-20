@@ -340,6 +340,7 @@ private fun PhoneEditorBody(state: EditorState, onExit: () -> Unit, addLibrary: 
             SideEffect { state.bodyShown = true }
             Column(Modifier.fillMaxSize()) {
                 EditorTopBar(state, onExit, Modifier.fillMaxWidth().height(42.dp).enterFade(skip = shown).tutorialGuard(any = true))
+                MepHostSetupBar(state)
                 Box(Modifier.fillMaxWidth().weight(1f).tutorialTarget("preview")) {
                     Preview(state, Modifier.fillMaxSize())
                     (state.drawing as? app.absentmotion.editor.PointMode)?.let { PointOverlay(state, it, Modifier.fillMaxSize()) }

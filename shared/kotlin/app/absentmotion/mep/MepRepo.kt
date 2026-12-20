@@ -89,6 +89,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         partRanges: List<Pair<Int, Int>>? = null,
         customRoomCode: String? = null,
         partLabels: List<String>? = null,
+        published: Boolean = true,
     ): MepProject {
         findByMasterProject(masterProjectId)?.let { return it }
         val id = localIdentity().let { if (!hostName.isNullOrBlank()) setDisplayName(hostName) else it }
@@ -106,7 +107,8 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             locked = true,
         )
         val ranges = when {
-            !partRanges.isNullOrEmpty() -> partRanges
+            partRanges != null -> partRanges
+            !published -> emptyList()
             scene.bookmarks.isNotEmpty() -> rangesFromBookmarks(scene.bookmarks, total)
             else -> equalRanges(total, 4)
         }
@@ -129,6 +131,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             hostName = id.displayName,
             spec = spec,
             parts = parts,
+            published = published,
             createdAt = ts,
             updatedAt = ts,
         )
@@ -149,11 +152,145 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         )
         MepPresenceHub.pushNotification(
             repoId,
-            "MEP Room Created",
-            "${project.title} (${parts.size} parts) • ${project.roomCode}",
+            if (published) "MEP Room Created" else "MEP Setup Started",
+            if (published) "${project.title} (${parts.size} parts) • ${project.roomCode}" else "Add song/video & cut parts on timeline",
             now = ts,
         )
         return project
+    }
+
+    @Synchronized
+    fun cutPartAt(repoId: String, timeMs: Int, timelineTotalMs: Int): MepProject {
+        val current = requireProject(repoId)
+        val ts = now()
+        val cut = timeMs.coerceAtLeast(250)
+        val totalEnd = maxOf(
+            timelineTotalMs,
+            current.parts.maxOfOrNull { it.endMs } ?: 0,
+            cut + 4_000,
+        )
+        val existingCuts = current.parts.map { it.startMs }.filter { it > 0 }.toMutableSet()
+        existingCuts += cut
+        val points = (listOf(0) + existingCuts.filter { it in 250 until (totalEnd - 200) }.sorted() + listOf(totalEnd)).distinct()
+        val newParts = points.zipWithNext().mapIndexed { i, (s, e) ->
+            val old = current.parts.getOrNull(i)
+            val id = String.format(Locale.ROOT, "part-%02d", i + 1)
+            MepPartSlot(
+                id = id,
+                label = old?.label ?: "Part ${i + 1}",
+                startMs = s,
+                endMs = e.coerceAtLeast(s + 250),
+                assigneeId = old?.assigneeId,
+                assigneeName = old?.assigneeName,
+                status = old?.status ?: MepPartStatus.Open,
+                headCommit = old?.headCommit,
+                approvedCommit = old?.approvedCommit,
+                revisionCount = old?.revisionCount ?: 0,
+                updatedAt = ts,
+            )
+        }
+        val updated = current.copy(parts = newParts, updatedAt = ts)
+        saveProject(updated)
+        return updated
+    }
+
+    @Synchronized
+    fun partsFromTimeline(repoId: String, scene: Scene): MepProject {
+        val current = requireProject(repoId)
+        val ts = now()
+        val audioClips = scene.layers.filter { it.kind == "audio" && it.endTime > it.startTime }.sortedBy { it.startTime }
+        val videoClips = scene.layers.filter { it.kind != "audio" && it.node[MEP_PART_ATTR] == null && it.endTime > it.startTime }.sortedBy { it.startTime }
+        val sourceClips = when {
+            audioClips.size >= 2 -> audioClips
+            videoClips.size >= 2 -> videoClips
+            else -> emptyList()
+        }
+        val total = maxOf(
+            scene.totalTime,
+            scene.layers.maxOfOrNull { it.endTime } ?: 0,
+            10_000,
+        )
+        val ranges = when {
+            sourceClips.isNotEmpty() -> {
+                val merged = ArrayList<Pair<Int, Int>>()
+                for (clip in sourceClips) {
+                    val s = clip.startTime.coerceAtLeast(0)
+                    val e = clip.endTime.coerceAtLeast(s + 250)
+                    if (merged.none { kotlin.math.abs(it.first - s) < 200 && kotlin.math.abs(it.second - e) < 200 }) {
+                        merged += s to e
+                    }
+                }
+                merged.sortedBy { it.first }
+            }
+            scene.bookmarks.isNotEmpty() -> rangesFromBookmarks(scene.bookmarks, total)
+            else -> listOf(0 to total)
+        }
+        val newParts = ranges.mapIndexed { i, (s, e) ->
+            MepPartSlot(
+                id = String.format(Locale.ROOT, "part-%02d", i + 1),
+                label = "Part ${i + 1}",
+                startMs = s,
+                endMs = e.coerceAtLeast(s + 250),
+                updatedAt = ts,
+            )
+        }
+        val audioName = audioClips.firstOrNull()?.label?.takeIf { it.isNotBlank() } ?: current.spec.masterAudioName
+        val updated = current.copy(
+            parts = newParts,
+            spec = current.spec.copy(masterAudioName = audioName),
+            updatedAt = ts,
+        )
+        saveProject(updated)
+        return updated
+    }
+
+    @Synchronized
+    fun undoLastCut(repoId: String): MepProject {
+        val current = requireProject(repoId)
+        val ts = now()
+        if (current.parts.size <= 1) {
+            val cleared = current.copy(parts = emptyList(), updatedAt = ts)
+            saveProject(cleared)
+            return cleared
+        }
+        val sorted = current.parts.sortedBy { it.startMs }
+        val mergedLast = sorted[sorted.lastIndex - 1].copy(endMs = sorted.last().endMs, updatedAt = ts)
+        val next = sorted.dropLast(2) + mergedLast
+        val updated = current.copy(parts = next, updatedAt = ts)
+        saveProject(updated)
+        return updated
+    }
+
+    @Synchronized
+    fun setPublished(repoId: String, published: Boolean, scene: Scene? = null): MepProject {
+        val current = requireProject(repoId)
+        val ts = now()
+        val audioName = scene?.layers?.firstOrNull { it.kind == "audio" }?.label?.takeIf { it.isNotBlank() }
+            ?: current.spec.masterAudioName
+        val finalParts = if (published && current.parts.isEmpty()) {
+            val total = maxOf(
+                scene?.totalTime ?: 0,
+                scene?.layers?.maxOfOrNull { it.endTime } ?: 0,
+                10_000,
+            )
+            listOf(MepPartSlot(id = "part-01", label = "Part 1", startMs = 0, endMs = total, updatedAt = ts))
+        } else current.parts
+        val updated = current.copy(
+            parts = finalParts,
+            spec = current.spec.copy(masterAudioName = audioName),
+            published = published,
+            updatedAt = ts,
+        )
+        saveProject(updated)
+        if (published) {
+            MepPresenceHub.pushNotification(
+                repoId,
+                "Room Published (${updated.parts.size} parts)",
+                "Share code: ${updated.roomCode}",
+                now = ts,
+            )
+        }
+        return updated
     }
 
     @Synchronized

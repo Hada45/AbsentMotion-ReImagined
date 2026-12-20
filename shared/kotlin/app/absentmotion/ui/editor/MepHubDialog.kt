@@ -589,6 +589,24 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(Am.PanelInset)
+                                    .clickable {
+                                        project = repo.setPublished(currentProject.repoId, false, state.project)
+                                        MepSession.focusPart(state.projectId, null)
+                                        onDismiss()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(stringResource(R.string.mep_hub_edit_cuts), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                Text("✂", color = Am.Accent, fontSize = 13.sp)
+                            }
+
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Am.PanelInset)
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -851,6 +869,67 @@ private fun ReviewNoteRow(note: MepReviewNote, partLabel: String, onSeek: () -> 
             Text(note.text, color = if (note.resolved) Am.Caption else Am.OnDark, fontSize = 12.sp)
         }
         SmallPill(if (note.resolved) "Done" else "Resolve", accent = !note.resolved, onClick = onToggleResolve)
+    }
+}
+
+@Composable
+internal fun MepHostSetupBar(state: EditorState, modifier: Modifier = Modifier) {
+    val mep = MepSession.projects[state.projectId] ?: return
+    if (mep.published || state.inGroup) return
+    val context = LocalContext.current
+    @Suppress("DEPRECATION")
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val repo = remember(state.store) { MepRepo(state.store) }
+    Row(
+        modifier
+            .fillMaxWidth()
+            .background(Am.Panel)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        SmallPill("✂ " + stringResource(R.string.mep_hub_cut_part), accent = true) {
+            val total = maxOf(
+                state.project.totalTime,
+                state.project.layers.maxOfOrNull { it.endTime } ?: 0,
+            )
+            val updated = repo.cutPartAt(mep.repoId, state.timeMs, total)
+            state.edit { s -> s.withoutBookmarks().withBookmarks(updated.parts.map { it.startMs }) }
+            Toast.makeText(context, "${updated.parts.size} parts", Toast.LENGTH_SHORT).show()
+        }
+        SmallPill(stringResource(R.string.mep_hub_from_clips)) {
+            val updated = repo.partsFromTimeline(mep.repoId, state.project)
+            state.edit { s -> s.withoutBookmarks().withBookmarks(updated.parts.map { it.startMs }) }
+            Toast.makeText(context, "${updated.parts.size} parts synced", Toast.LENGTH_SHORT).show()
+        }
+        if (mep.parts.isNotEmpty()) {
+            SmallPill("Undo") {
+                val updated = repo.undoLastCut(mep.repoId)
+                state.edit { s -> s.withoutBookmarks().withBookmarks(updated.parts.map { it.startMs }) }
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(7.dp))
+                .background(StatusApproved)
+                .clickable {
+                    val published = repo.setPublished(mep.repoId, true, state.project)
+                    state.edit { s -> s.withoutBookmarks().withBookmarks(published.parts.map { it.startMs }) }
+                    clipboard.setText(AnnotatedString(published.roomCode))
+                    Toast.makeText(context, "Published • ${published.roomCode} copied", Toast.LENGTH_LONG).show()
+                }
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "${stringResource(R.string.mep_hub_publish_room)} (${mep.parts.size})",
+                color = Color.Black,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+        }
     }
 }
 

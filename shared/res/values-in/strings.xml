@@ -3565,4 +3565,12 @@
     <string name="mep_hub_set_duration">Atur durasi</string>
     <string name="mep_hub_room_code_label">Kode Room</string>
     <string name="mep_hub_your_part">Part Kamu</string>
+    <string name="mep_hub_find_room">CARI ROOM</string>
+    <string name="mep_hub_cut_part">Potong Part</string>
+    <string name="mep_hub_from_clips">Dari Klip</string>
+    <string name="mep_hub_publish_room">Terbitkan</string>
+    <string name="mep_hub_edit_cuts">Atur Potongan Part di Timeline</string>
+    <string name="mep_hub_available_parts">Part Tersedia</string>
+    <string name="mep_hub_room_not_found">Kode Room belum ditemukan di perangkat ini. Pastikan Host sudah membuatnya (sync P2P lintas perangkat hadir di Fase 2).</string>
+    <string name="mep_hub_host_timeline_hint">Selanjutnya kamu akan masuk ke timeline untuk menambah lagu/video dan memotong batas tiap Part secara presisi.</string>
 </resources>
