@@ -439,7 +439,7 @@ static jlong exportOpened(JNIEnv* e, jstring path, jstring codec, jint width, ji
         auto made = std::make_unique<Export>();
         Export& x = *made;
         x.path = file;
-        x.fps = std::max(fps, 1);
+        x.fps = std::max<int>(fps, 1);
         x.frameBytes = (int64_t)width * height * 4;
         absent::EncodeSpec spec = SpecOf(name, width, height, fps, bitrate, fps);
         spec.bgra = true;
