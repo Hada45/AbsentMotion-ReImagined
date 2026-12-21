@@ -567,7 +567,7 @@ Java_app_absentmotion_ai_AiNative_nativeInterpolate(JNIEnv *env, jobject, jlong 
         const decltype(rows)* work;
         int from, to;
     };
-    const int split = std::clamp(std::min(ncnn::get_big_cpu_count(), height / 16), 1, 8);
+    const int split = std::clamp(std::min<int>(ncnn::get_big_cpu_count(), static_cast<int>(height) / 16), 1, 8);
     std::vector<Band> bands;
     for (int k = 0; k < split; k++) bands.push_back({&rows, height * k / split, height * (k + 1) / split});
 #ifdef _WIN32
