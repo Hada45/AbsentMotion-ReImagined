@@ -458,6 +458,15 @@ object MepP2pSync : MepTransport {
                     }
                     if (allOk) {
                         repo.recordRemoteCommit(repoId, commit)
+                        MepSession.notifyRemoteCommit(
+                            MepRemoteCommitEvent(
+                                repoId = repoId,
+                                partId = commit.partId,
+                                commitHash = commit.hash,
+                                authorName = commit.authorName,
+                                message = commit.message,
+                            ),
+                        )
                     }
                 }
             }

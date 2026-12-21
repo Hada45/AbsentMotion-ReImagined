@@ -558,6 +558,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                         }
                     }
 
+                    val isLocalHost = identity.editorId == currentProject.hostId
                     Column(
                         Modifier.fillMaxWidth().heightIn(max = 370.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
@@ -597,6 +598,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                 SimplePartRow(
                                     part = part,
                                     isFocused = isFocused,
+                                    isHost = isLocalHost,
                                     commentCount = commentCount,
                                     enabled = !busy,
                                     onFocus = {
@@ -661,7 +663,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                         importTargetPartId = part.id
                                         importPicker.launch()
                                     },
-                                    onDelete = if (currentProject.parts.size > 1) {
+                                    onDelete = if (isLocalHost && currentProject.parts.size > 1) {
                                         {
                                             if (focusedPartId == part.id) MepSession.focusPart(state.projectId, null)
                                             val updated = repo.removePart(currentProject.repoId, part.id)
@@ -674,26 +676,28 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 
                             Spacer(Modifier.height(2.dp))
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Box(
-                                    Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(9.dp))
-                                        .background(Am.Button)
-                                        .clickable(enabled = !busy) {
-                                            val lastEnd = currentProject.parts.maxOfOrNull { it.endMs } ?: 0
-                                            val updated = repo.addPart(currentProject.repoId, "Part ${currentProject.parts.size + 1}", lastEnd, lastEnd + 6000)
-                                            setProject(updated)
-                                            MepP2pSync.broadcastManifest(updated)
-                                            val maxEnd = updated.parts.maxOfOrNull { it.endMs } ?: state.project.totalTime
-                                            state.edit { s ->
-                                                val resized = if (maxEnd > s.totalTime) app.absentmotion.model.Scene(s.node.with("totalTime", "$maxEnd")) else s
-                                                resized.withBookmarks(updated.parts.map { it.startMs })
+                                if (isLocalHost) {
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(Am.Button)
+                                            .clickable(enabled = !busy) {
+                                                val lastEnd = currentProject.parts.maxOfOrNull { it.endMs } ?: 0
+                                                val updated = repo.addPart(currentProject.repoId, "Part ${currentProject.parts.size + 1}", lastEnd, lastEnd + 6000)
+                                                setProject(updated)
+                                                MepP2pSync.broadcastManifest(updated)
+                                                val maxEnd = updated.parts.maxOfOrNull { it.endMs } ?: state.project.totalTime
+                                                state.edit { s ->
+                                                    val resized = if (maxEnd > s.totalTime) app.absentmotion.model.Scene(s.node.with("totalTime", "$maxEnd")) else s
+                                                    resized.withBookmarks(updated.parts.map { it.startMs })
+                                                }
                                             }
-                                        }
-                                        .padding(vertical = 9.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(stringResource(R.string.mep_hub_add_part), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            .padding(vertical = 9.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(stringResource(R.string.mep_hub_add_part), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                                 Box(
                                     Modifier
@@ -817,22 +821,24 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                             Text(stringResource(R.string.mep_hub_online_editors), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             peers.forEach { peer -> PeerRow(peer, currentProject) }
 
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Am.PanelInset)
-                                    .clickable {
-                                        setProject(repo.setPublished(currentProject.repoId, false, state.project))
-                                        MepSession.focusPart(state.projectId, null)
-                                        onDismiss()
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(stringResource(R.string.mep_hub_edit_cuts), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                Text("✂", color = Am.Accent, fontSize = 13.sp)
+                            if (isLocalHost) {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Am.PanelInset)
+                                        .clickable {
+                                            setProject(repo.setPublished(currentProject.repoId, false, state.project))
+                                            MepSession.focusPart(state.projectId, null)
+                                            onDismiss()
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(stringResource(R.string.mep_hub_edit_cuts), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    Text("✂", color = Am.Accent, fontSize = 13.sp)
+                                }
                             }
 
                             Row(
@@ -848,15 +854,24 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     Text(stringResource(R.string.mep_hub_spec_lock), color = Am.OnDark, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                     Text("Cache ${formatBytes(repo.blobStore(currentProject.repoId).totalBytes())}", color = Am.Caption, fontSize = 10.sp)
                                 }
-                                Switch(
-                                    checked = currentProject.spec.locked,
-                                    onCheckedChange = {
-                                        val updated = repo.setSpecLocked(currentProject.repoId, it)
-                                        setProject(updated)
-                                        MepP2pSync.broadcastManifest(updated)
-                                    },
-                                    colors = SwitchDefaults.colors(checkedThumbColor = Am.OnAccent, checkedTrackColor = Am.Accent),
-                                )
+                                if (isLocalHost) {
+                                    Switch(
+                                        checked = currentProject.spec.locked,
+                                        onCheckedChange = {
+                                            val updated = repo.setSpecLocked(currentProject.repoId, it)
+                                            setProject(updated)
+                                            MepP2pSync.broadcastManifest(updated)
+                                        },
+                                        colors = SwitchDefaults.colors(checkedThumbColor = Am.OnAccent, checkedTrackColor = Am.Accent),
+                                    )
+                                } else {
+                                    Text(
+                                        if (currentProject.spec.locked) "Locked" else "Unlocked",
+                                        color = Am.Caption,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
                             }
 
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -906,6 +921,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
 private fun SimplePartRow(
     part: MepPartSlot,
     isFocused: Boolean,
+    isHost: Boolean,
     commentCount: Int,
     enabled: Boolean,
     onFocus: () -> Unit,
@@ -987,15 +1003,17 @@ private fun SimplePartRow(
                 containerColor = Am.Button,
             ) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_comments) + if (commentCount > 0) " ($commentCount)" else "", color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onComments() })
-                DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_set_duration), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onSetDuration() })
+                if (isHost) {
+                    DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_set_duration), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onSetDuration() })
+                }
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_commit), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onCommit() })
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_history), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onHistory() })
-                if (part.headCommit != null && part.status != MepPartStatus.Approved) {
+                if (isHost && part.headCommit != null && (part.status != MepPartStatus.Approved || part.approvedCommit != part.headCommit)) {
                     DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_approve), color = StatusApproved, fontSize = 13.sp) }, onClick = { menuOpen = false; onApprove() })
                 }
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_export_part) + " .abspart", color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onExport() })
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_import_part), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onImport() })
-                if (onDelete != null) {
+                if (isHost && onDelete != null) {
                     DropdownMenuItem(text = { Text("Delete", color = StatusRevision, fontSize = 13.sp) }, onClick = { menuOpen = false; onDelete() })
                 }
             }

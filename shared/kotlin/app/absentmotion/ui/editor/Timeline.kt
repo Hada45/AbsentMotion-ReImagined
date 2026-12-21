@@ -355,10 +355,87 @@ fun Timeline(state: EditorState, modifier: Modifier = Modifier) {
         }
         if (loaded != null && loaded.published) {
             app.absentmotion.mep.MepP2pSync.resumeRoomAsync(repo, loaded)
+            if (!state.inGroup) {
+                val focusedId = app.absentmotion.mep.MepSession.focusedPartIds[state.projectId]
+                val mediaDir = state.store.mediaDir(state.projectId)
+                val fontsDir = java.io.File(context.filesDir, "fonts")
+                val outdated = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val pending = repo.outdatedPartIds(loaded.repoId, state.project, excludePartId = focusedId)
+                    if (pending.isNotEmpty()) {
+                        repo.materializeCommitBlobs(loaded.repoId, mediaDir, onlyApproved = false, partIds = pending, fontsDir = fontsDir)
+                    }
+                    pending
+                }
+                if (outdated.isNotEmpty() && !state.inGroup) {
+                    val curFocused = app.absentmotion.mep.MepSession.focusedPartIds[state.projectId]
+                    val toMerge = if (curFocused != null) outdated - curFocused else outdated
+                    if (toMerge.isNotEmpty()) {
+                        runCatching {
+                            state.edit { latest ->
+                                repo.autoMergeIntoMaster(
+                                    repoId = loaded.repoId,
+                                    masterScene = latest,
+                                    targetMediaDir = mediaDir,
+                                    onlyApproved = false,
+                                    fontsDir = fontsDir,
+                                    partIds = toMerge,
+                                ).updatedScene
+                            }
+                        }
+                    }
+                }
+            }
         }
         val activePart = loaded?.let { app.absentmotion.mep.MepSession.activePart(state.projectId) }
         if (activePart != null && state.frame == 0 && activePart.startMs > 0) {
             state.frame = state.scene.frameAt(activePart.startMs)
+        }
+    }
+    LaunchedEffect(state.projectId) {
+        val repo = app.absentmotion.mep.MepRepo(state.store)
+        app.absentmotion.mep.MepSession.remoteCommits.collect { ev ->
+            val currentMep = app.absentmotion.mep.MepSession.projects[state.projectId]
+                ?: kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { repo.findByMasterProject(state.projectId) }
+                ?: return@collect
+            if (currentMep.repoId != ev.repoId) return@collect
+            val partLabel = currentMep.part(ev.partId)?.label ?: ev.partId
+            val focusedId = app.absentmotion.mep.MepSession.focusedPartIds[state.projectId]
+            if (focusedId == ev.partId) {
+                android.widget.Toast.makeText(context, "${ev.authorName} updated $partLabel — open MEP Hub to sync", android.widget.Toast.LENGTH_SHORT).show()
+                return@collect
+            }
+            if (state.inGroup) {
+                android.widget.Toast.makeText(context, "${ev.authorName} updated $partLabel — exit group to auto-sync", android.widget.Toast.LENGTH_SHORT).show()
+                return@collect
+            }
+            val mediaDir = state.store.mediaDir(state.projectId)
+            val fontsDir = java.io.File(context.filesDir, "fonts")
+            val ready = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    repo.materializeCommitBlobs(ev.repoId, mediaDir, onlyApproved = false, partIds = setOf(ev.partId), fontsDir = fontsDir)
+                    true
+                }.getOrDefault(false)
+            }
+            if (ready && !state.inGroup && app.absentmotion.mep.MepSession.focusedPartIds[state.projectId] != ev.partId) {
+                var merged = 0
+                runCatching {
+                    state.edit { latest ->
+                        val report = repo.autoMergeIntoMaster(
+                            repoId = ev.repoId,
+                            masterScene = latest,
+                            targetMediaDir = mediaDir,
+                            onlyApproved = false,
+                            fontsDir = fontsDir,
+                            partIds = setOf(ev.partId),
+                        )
+                        merged = report.mergedParts
+                        report.updatedScene
+                    }
+                }
+                if (merged > 0) {
+                    android.widget.Toast.makeText(context, "Synced $partLabel from ${ev.authorName}", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
     LaunchedEffect(view, state.selectedId, state.revealCount) { if (deskLayout) view.revealRow() else view.revealSelected() }

@@ -6,6 +6,7 @@ import org.json.JSONObject
 
 const val MEP_FORMAT_VERSION = 1
 const val MEP_PART_ATTR = "mepPartId"
+const val MEP_COMMIT_ATTR = "mepCommit"
 const val MEP_BLOB_SCHEME = "mepblob://"
 
 data class MepSpec(

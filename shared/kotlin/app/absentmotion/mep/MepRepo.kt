@@ -441,7 +441,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
                 else it.copy(
                     assigneeId = it.assigneeId ?: commit.authorId,
                     assigneeName = it.assigneeName ?: commit.authorName,
-                    status = if (it.status == MepPartStatus.Approved) MepPartStatus.Approved else MepPartStatus.Submitted,
+                    status = MepPartStatus.Submitted,
                     headCommit = commit.hash,
                     revisionCount = maxOf(it.revisionCount + 1, 1),
                     updatedAt = ts,
@@ -922,10 +922,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         writeCommit(repoId, commit)
         writeRef(repoId, partId, commitHash)
 
-        val nextStatus = when (part.status) {
-            MepPartStatus.Approved -> MepPartStatus.Approved
-            else -> MepPartStatus.Submitted
-        }
+        val nextStatus = MepPartStatus.Submitted
         val updated = project.copy(
             parts = project.parts.map {
                 if (it.id != partId) it
@@ -1019,6 +1016,66 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         return updated
     }
 
+    fun outdatedPartIds(
+        repoId: String,
+        masterScene: Scene,
+        excludePartId: String? = null,
+        onlyApproved: Boolean = false,
+    ): Set<String> {
+        val project = load(repoId) ?: return emptySet()
+        val store = blobStore(repoId)
+        val result = LinkedHashSet<String>()
+        for (part in project.parts) {
+            if (part.id == excludePartId) continue
+            val chosenHash = if (onlyApproved) part.approvedCommit else (part.headCommit ?: part.approvedCommit)
+            if (chosenHash == null) continue
+            val commit = loadCommit(repoId, chosenHash) ?: continue
+            if (!store.exists(commit.sceneHash)) continue
+            val existing = masterScene.layers.firstOrNull { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == part.id }
+            if (existing == null || existing.node[MEP_COMMIT_ATTR] != chosenHash) {
+                result += part.id
+            }
+        }
+        return result
+    }
+
+    fun materializeCommitBlobs(
+        repoId: String,
+        targetMediaDir: File,
+        onlyApproved: Boolean = false,
+        partIds: Set<String>? = null,
+        fontsDir: File? = null,
+    ): Int {
+        val project = load(repoId) ?: return 0
+        val store = blobStore(repoId)
+        val mepMediaDir = File(targetMediaDir, "mep").apply { mkdirs() }
+        var copied = 0
+        for (part in project.parts) {
+            if (partIds != null && part.id !in partIds) continue
+            val chosenHash = if (onlyApproved) part.approvedCommit else (part.headCommit ?: part.approvedCommit)
+            val commit = chosenHash?.let { loadCommit(repoId, it) } ?: continue
+            for (blob in commit.blobs) {
+                val src = store.fileOf(blob.hash) ?: continue
+                if (blob.kind == "font" && fontsDir != null) {
+                    fontsDir.mkdirs()
+                    val destFont = File(fontsDir, safeFileName(blob.fileName))
+                    if (!destFont.isFile) {
+                        src.copyTo(destFont, overwrite = false)
+                        copied++
+                    }
+                    continue
+                }
+                val destName = "${blob.hash.take(16)}_${safeFileName(blob.fileName)}"
+                val dest = File(mepMediaDir, destName)
+                if (!dest.isFile || dest.length() != src.length()) {
+                    src.copyTo(dest, overwrite = true)
+                    copied++
+                }
+            }
+        }
+        return copied
+    }
+
     @Synchronized
     fun autoMergeIntoMaster(
         repoId: String,
@@ -1026,6 +1083,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         targetMediaDir: File,
         onlyApproved: Boolean = false,
         fontsDir: File? = null,
+        partIds: Set<String>? = null,
     ): MepMergeReport {
         val project = requireProject(repoId)
         val store = blobStore(repoId)
@@ -1038,7 +1096,8 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
 
         for (part in project.parts) {
             partStarts += part.startMs
-            val chosenHash = if (onlyApproved) part.approvedCommit else (part.approvedCommit ?: part.headCommit)
+            if (partIds != null && part.id !in partIds) continue
+            val chosenHash = if (onlyApproved) part.approvedCommit else (part.headCommit ?: part.approvedCommit)
             if (chosenHash == null) {
                 skipped++
                 continue
@@ -1087,7 +1146,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             )
             val existing = current.layers.firstOrNull { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == part.id }
             val containerId = existing?.id ?: current.freeLayerId()
-            val embedLayer = buildPartEmbedLayer(containerId, part, project.spec, innerSceneNode)
+            val embedLayer = buildPartEmbedLayer(containerId, part, project.spec, innerSceneNode, chosenHash)
 
             current = if (existing != null) {
                 current.update(existing.id) { embedLayer }
@@ -1105,12 +1164,14 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             current = Scene(current.node.with("totalTime", "$maxPartEnd"))
         }
 
-        MepPresenceHub.pushNotification(
-            repoId,
-            "Auto-Merge Completed",
-            "Merged $merged part(s) into Master Timeline",
-            now = now(),
-        )
+        if (partIds == null) {
+            MepPresenceHub.pushNotification(
+                repoId,
+                "Auto-Merge Completed",
+                "Merged $merged part(s) into Master Timeline",
+                now = now(),
+            )
+        }
         return MepMergeReport(mergedParts = merged, skippedParts = skipped, copiedBlobs = copiedBlobs, updatedScene = current)
     }
 
@@ -1270,7 +1331,13 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         children,
     )
 
-    private fun buildPartEmbedLayer(layerId: Long, part: MepPartSlot, spec: MepSpec, innerScene: XmlNode): Layer = Layer(
+    private fun buildPartEmbedLayer(
+        layerId: Long,
+        part: MepPartSlot,
+        spec: MepSpec,
+        innerScene: XmlNode,
+        commitHash: String? = null,
+    ): Layer = Layer(
         XmlNode(
             "embedScene",
             linkedMapOf(
@@ -1279,7 +1346,9 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
                 "startTime" to "${part.startMs}",
                 "endTime" to "${part.endMs}",
                 MEP_PART_ATTR to part.id,
-            ),
+            ).apply {
+                if (!commitHash.isNullOrEmpty()) put(MEP_COMMIT_ATTR, commitHash)
+            },
             listOf(
                 XmlNode(
                     "transform",

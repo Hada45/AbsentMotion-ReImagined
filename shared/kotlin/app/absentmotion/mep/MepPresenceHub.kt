@@ -1,17 +1,34 @@
 package app.absentmotion.mep
 
 import androidx.compose.runtime.mutableStateMapOf
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+data class MepRemoteCommitEvent(
+    val repoId: String,
+    val partId: String,
+    val commitHash: String,
+    val authorName: String,
+    val message: String,
+)
+
 object MepSession {
     val projects = mutableStateMapOf<String, MepProject>()
     val focusedPartIds = mutableStateMapOf<String, String>()
     val loopActivePart = mutableStateMapOf<String, Boolean>()
+    private val _remoteCommits = MutableSharedFlow<MepRemoteCommitEvent>(extraBufferCapacity = 32)
+    val remoteCommits: SharedFlow<MepRemoteCommitEvent> = _remoteCommits.asSharedFlow()
+
+    fun notifyRemoteCommit(event: MepRemoteCommitEvent) {
+        _remoteCommits.tryEmit(event)
+    }
 
     fun bind(project: MepProject) {
         projects[project.masterProjectId] = project

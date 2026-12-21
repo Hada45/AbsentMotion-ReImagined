@@ -307,4 +307,66 @@ class MepRepoTest {
         val deleted = repo.deleteReviewNote(project.repoId, reloaded.notes.first().id)
         assertEquals(0, deleted.notes.size)
     }
+
+    @Test
+    fun autoMergePicksHeadCommitAfterApprovalAndTracksOutdatedParts() {
+        val repo = MepRepo(temp.newFolder("mep-live-merge"))
+        val mediaDir = temp.newFolder("mep-live-media")
+        val master = emptyScene(totalTime = 12_000)
+        val project = repo.createFromProject(
+            "p950",
+            master,
+            hostName = "Host",
+            partRanges = MepRepo.rangesFromDurationsSec(listOf(6, 6)),
+        )
+
+        val v1Scene = emptyScene(totalTime = 6_000)
+            .add(Layer(XmlNode("shape", linkedMapOf("id" to "10", "label" to "OldShape", "startTime" to "0", "endTime" to "2000"))))
+        val c1 = repo.commitPart(project.repoId, "part-01", v1Scene, "ed2", "Guest", "v1 old")
+        val approved = repo.approvePart(project.repoId, "part-01")
+        assertEquals(MepPartStatus.Approved, approved.part("part-01")?.status)
+        assertEquals(c1.hash, approved.part("part-01")?.approvedCommit)
+
+        // Newer commit v2 arrives after v1 was already approved
+        val v2Scene = emptyScene(totalTime = 6_000)
+            .add(Layer(XmlNode("shape", linkedMapOf("id" to "11", "label" to "BirdLayer", "startTime" to "300", "endTime" to "2300"))))
+        val c2 = repo.commitPart(project.repoId, "part-01", v2Scene, "ed2", "Guest", "v2 bird")
+        val afterV2 = repo.load(project.repoId)!!
+        assertEquals(MepPartStatus.Submitted, afterV2.part("part-01")?.status)
+        assertEquals(c1.hash, afterV2.part("part-01")?.approvedCommit)
+        assertEquals(c2.hash, afterV2.part("part-01")?.headCommit)
+
+        // outdatedPartIds sees part-01 unmerged and respects excludePartId
+        assertEquals(setOf("part-01"), repo.outdatedPartIds(project.repoId, master))
+        assertEquals(emptySet<String>(), repo.outdatedPartIds(project.repoId, master, excludePartId = "part-01"))
+
+        // autoMergeIntoMaster (onlyApproved = false) must pick headCommit (v2 BirdLayer), not stale approvedCommit (v1)
+        val report = repo.autoMergeIntoMaster(
+            repoId = project.repoId,
+            masterScene = master,
+            targetMediaDir = mediaDir,
+            onlyApproved = false,
+            partIds = setOf("part-01"),
+        )
+        assertEquals(1, report.mergedParts)
+        val embed = report.updatedScene.layers.first { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == "part-01" }
+        assertEquals(c2.hash, embed.node[MEP_COMMIT_ATTR])
+        val innerXml = embed.node.child("scene")!!.toString()
+        assertTrue("Expected latest BirdLayer in merged embedScene, got $innerXml", innerXml.contains("BirdLayer"))
+        assertFalse("Did not expect stale OldShape in merged embedScene", innerXml.contains("OldShape"))
+
+        // Once merged with latest commit hash, outdatedPartIds returns empty
+        assertEquals(emptySet<String>(), repo.outdatedPartIds(project.repoId, report.updatedScene))
+
+        // onlyApproved = true still merges the approved snapshot (v1 OldShape)
+        val approvedOnly = repo.autoMergeIntoMaster(
+            repoId = project.repoId,
+            masterScene = master,
+            targetMediaDir = mediaDir,
+            onlyApproved = true,
+        )
+        val approvedEmbed = approvedOnly.updatedScene.layers.first { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == "part-01" }
+        assertEquals(c1.hash, approvedEmbed.node[MEP_COMMIT_ATTR])
+        assertTrue(approvedEmbed.node.child("scene")!!.toString().contains("OldShape"))
+    }
 }
