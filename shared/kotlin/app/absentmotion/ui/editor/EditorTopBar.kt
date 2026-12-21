@@ -214,6 +214,7 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
                         Text("↻", color = if (partLoopOn) Am.Accent else Am.OnDarkDim, fontSize = 11.sp, maxLines = 1)
                     }
                 }
+                val syncAct = app.absentmotion.mep.MepSession.syncActivities[state.projectId]
                 Row(
                     Modifier
                         .padding(end = 4.dp)
@@ -224,14 +225,29 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
                         .enterFade(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.size(7.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0xFF22C55E)))
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        if (activePart != null) "${activePart.label} • $online" else "MEP $online",
-                        color = Am.OnDark,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                    )
+                    if (syncAct?.active == true) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            modifier = Modifier.size(10.dp),
+                            color = Am.Accent,
+                            strokeWidth = 1.6.dp,
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            syncAct.label.ifEmpty { "Syncing" },
+                            color = Am.Accent,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                    } else {
+                        Box(Modifier.size(7.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0xFF22C55E)))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            if (activePart != null) "${activePart.label} • $online" else "MEP $online",
+                            color = Am.OnDark,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                        )
+                    }
                     if (unread > 0) {
                         Spacer(Modifier.width(4.dp))
                         Box(Modifier.size(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Am.Accent))

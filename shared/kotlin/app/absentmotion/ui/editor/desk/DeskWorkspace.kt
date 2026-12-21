@@ -346,6 +346,7 @@ internal fun RowScope.DeskTopBar(state: EditorState, onExit: () -> Unit, menu: @
                 Text("↻", color = if (partLoopOn) Am.Accent else Am.OnDarkDim, fontSize = 12.sp, maxLines = 1)
             }
         }
+        val syncAct = app.absentmotion.mep.MepSession.syncActivities[state.projectId]
         Row(
             Modifier
                 .padding(end = 6.dp)
@@ -356,15 +357,31 @@ internal fun RowScope.DeskTopBar(state: EditorState, onExit: () -> Unit, menu: @
                 .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(7.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0xFF22C55E)))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                if (activePart != null) "${activePart.label} • $online" else "MEP $online",
-                color = Am.OnDark,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
+            if (syncAct?.active == true) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    modifier = Modifier.size(11.dp),
+                    color = Am.Accent,
+                    strokeWidth = 1.7.dp,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    syncAct.label.ifEmpty { "Syncing" },
+                    color = Am.Accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            } else {
+                Box(Modifier.size(7.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color(0xFF22C55E)))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (activePart != null) "${activePart.label} • $online" else "MEP $online",
+                    color = Am.OnDark,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
             if (unread > 0) {
                 Spacer(Modifier.width(5.dp))
                 Box(Modifier.size(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Am.Accent))

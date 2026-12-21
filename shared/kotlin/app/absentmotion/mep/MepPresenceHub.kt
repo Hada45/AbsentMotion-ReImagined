@@ -19,15 +19,30 @@ data class MepRemoteCommitEvent(
     val message: String,
 )
 
+data class MepSyncActivity(
+    val active: Boolean = false,
+    val label: String = "",
+    val progress: Float? = null,
+)
+
 object MepSession {
     val projects = mutableStateMapOf<String, MepProject>()
     val focusedPartIds = mutableStateMapOf<String, String>()
     val loopActivePart = mutableStateMapOf<String, Boolean>()
+    val syncActivities = mutableStateMapOf<String, MepSyncActivity>()
     private val _remoteCommits = MutableSharedFlow<MepRemoteCommitEvent>(extraBufferCapacity = 32)
     val remoteCommits: SharedFlow<MepRemoteCommitEvent> = _remoteCommits.asSharedFlow()
 
     fun notifyRemoteCommit(event: MepRemoteCommitEvent) {
         _remoteCommits.tryEmit(event)
+    }
+
+    fun setSyncActivity(masterProjectId: String, label: String, progress: Float? = null) {
+        syncActivities[masterProjectId] = MepSyncActivity(active = true, label = label, progress = progress)
+    }
+
+    fun clearSyncActivity(masterProjectId: String) {
+        syncActivities.remove(masterProjectId)
     }
 
     fun bind(project: MepProject) {

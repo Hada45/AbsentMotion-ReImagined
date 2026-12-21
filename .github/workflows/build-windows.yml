@@ -66,6 +66,12 @@ jobs:
           Remove-Item $archive, C:\jbr21-stage -Recurse -Force
           if (-not (Test-Path "C:\jbr21\bin\jpackage.exe")) { throw "jpackage.exe missing in JBR21" }
           if (-not (Test-Path "C:\jbr21\include\win32\jni_md.h")) { throw "jni_md.h missing in JBR21" }
+          # JBR 21 bundles an old 14.29 msvcp140.dll which crashes MSVC 14.52+ binaries (Skia/amdesktop)
+          # on std::mutex::_Mtx_init_in_situ; replace it with the runner's current VC++ runtime DLLs.
+          foreach ($dll in @("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+            $sysDll = Join-Path "$env:SystemRoot\System32" $dll
+            if (Test-Path $sysDll) { Copy-Item $sysDll "C:\jbr21\bin\$dll" -Force }
+          }
           "JAVA_HOME=C:\jbr21" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "C:\jbr21\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "C:\jbr21\bin\java.exe" -version

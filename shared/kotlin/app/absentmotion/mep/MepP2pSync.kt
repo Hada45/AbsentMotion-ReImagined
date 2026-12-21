@@ -63,21 +63,35 @@ object MepP2pSync : MepTransport {
     }
 
     suspend fun hostPublishRoom(repo: MepRepo, project: MepProject): MepProject = withContext(Dispatchers.IO) {
-        if (!ensureStarted(repo)) return@withContext project
+        activeRepos[project.repoId] = repo
         val secret = project.roomSecret.ifEmpty { MepRepo.generateRoomSecret() }
-        MepP2pNative.nativeRegisterLocalRepo(project.repoId, repo.repoFolder(project.repoId).absolutePath, secret)
-        val res = runCatching {
-            JSONObject(MepP2pNative.nativeCreateRoomTicket(project.repoId, project.roomCode, secret))
-        }.getOrNull()
-        val ticket = res?.takeIf { it.optBoolean("ok", false) }?.optString("ticket", "").orEmpty()
-        val updated = if (ticket.isNotEmpty()) {
-            repo.updateP2pTicket(project.repoId, ticket, _localAddrJson.value.orEmpty())
-        } else project
-        trackActiveRoom(repo, updated)
-        updated
+        var current = project
+        // 1. Primary: publish to Cloudflare Workers + Durable Objects (async 24/7)
+        val cloud = MepCloudSync.publishRoom(repo, current)
+        if (cloud.isSuccess) {
+            current = cloud.getOrNull() ?: current
+            _connected.value = true
+        }
+        // 2. Best-effort P2P ticket (optional fallback)
+        if (ensureStarted(repo)) {
+            MepP2pNative.nativeRegisterLocalRepo(current.repoId, repo.repoFolder(current.repoId).absolutePath, secret)
+            val res = runCatching {
+                JSONObject(MepP2pNative.nativeCreateRoomTicket(current.repoId, current.roomCode, secret))
+            }.getOrNull()
+            val ticket = res?.takeIf { it.optBoolean("ok", false) }?.optString("ticket", "").orEmpty()
+            if (ticket.isNotEmpty()) {
+                current = repo.updateP2pTicket(current.repoId, ticket, _localAddrJson.value.orEmpty())
+            }
+            trackActiveRoom(repo, current)
+        }
+        current
     }
 
     fun resumeRoomAsync(repo: MepRepo, project: MepProject) {
+        activeRepos[project.repoId] = repo
+        // 1. Primary: Cloudflare full room sync + auto-reconnecting WebSocket
+        MepCloudSync.resumeRoomAsync(repo, project)
+        // 2. Best-effort P2P resume
         scope.launch {
             if (!ensureStarted(repo)) return@launch
             if (project.roomSecret.isEmpty()) return@launch
@@ -110,16 +124,32 @@ object MepP2pSync : MepTransport {
     suspend fun lookupRemoteRoom(repo: MepRepo, input: String): Result<RemoteRoomPreview> = withContext(Dispatchers.IO) {
         val raw = input.trim()
         if (raw.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Enter Room Code"))
+
+        // 1. Primary: Cloudflare lookup supports BOTH short Room Codes (AM-MEP-XXXX-XXXX) and tickets
+        val cloudSnap = MepCloudSync.lookupRoom(raw).getOrNull()
+        if (cloudSnap != null) {
+            return@withContext Result.success(
+                RemoteRoomPreview(
+                    project = cloudSnap.manifest.copy(roomSecret = cloudSnap.roomSecret),
+                    roomSecret = cloudSnap.roomSecret,
+                    roomTicket = if (raw.startsWith("AM-MEP1-")) raw else cloudSnap.manifest.roomTicket,
+                    hostNodeId = "",
+                    hostAddrJson = cloudSnap.manifest.hostAddrJson,
+                ),
+            )
+        }
+
+        // 2. Fallback: local repo or direct P2P ticket
         if (!raw.startsWith("AM-MEP1-")) {
             val local = repo.findByRoomCode(raw)
             return@withContext if (local != null) {
                 Result.success(RemoteRoomPreview(local, local.roomSecret, local.roomTicket, "", local.hostAddrJson))
             } else {
-                Result.failure(IllegalStateException("Room not found locally. Paste a full P2P Room Ticket (AM-MEP1-...) to connect across devices."))
+                Result.failure(IllegalStateException("Room not found on cloud or locally. Check Room Code or internet connection."))
             }
         }
         if (!ensureStarted(repo)) {
-            return@withContext Result.failure(IllegalStateException("P2P engine unavailable on this device"))
+            return@withContext Result.failure(IllegalStateException("Could not reach Cloud or P2P engine"))
         }
         val res = runCatching { JSONObject(MepP2pNative.nativeJoinRoom(raw)) }.getOrNull()
             ?: return@withContext Result.failure(IllegalStateException("Invalid P2P response"))
@@ -162,22 +192,30 @@ object MepP2pSync : MepTransport {
             base = Scene(base.node.with("totalTime", "$totalMs"))
                 .withBookmarks(preview.project.parts.map { it.startMs })
             val newId = store.create(base)
-            if (!spec.masterAudioHash.isNullOrEmpty() && preview.hostAddrJson.isNotEmpty() && MepP2pNative.available) {
+            if (!spec.masterAudioHash.isNullOrEmpty()) {
                 val blobs = repo.blobStore(preview.project.repoId)
                 val destBlob = File(repo.repoFolder(preview.project.repoId), "blobs/${spec.masterAudioHash}")
                 val fetched = if (blobs.exists(spec.masterAudioHash)) true else {
-                    val fRes = runCatching {
-                        JSONObject(
-                            MepP2pNative.nativeFetchBlob(
-                                preview.hostAddrJson,
-                                preview.roomSecret,
-                                preview.project.repoId,
-                                spec.masterAudioHash,
-                                destBlob.absolutePath,
-                            ),
-                        )
-                    }.getOrNull()
-                    fRes?.optBoolean("ok", false) == true
+                    val cloudOk = MepCloudSync.downloadBlobWithProgress(
+                        roomCode = preview.project.roomCode,
+                        roomSecret = preview.roomSecret,
+                        sha256 = spec.masterAudioHash,
+                        destFile = destBlob,
+                    )
+                    if (cloudOk) true else if (preview.hostAddrJson.isNotEmpty() && MepP2pNative.available) {
+                        val fRes = runCatching {
+                            JSONObject(
+                                MepP2pNative.nativeFetchBlob(
+                                    preview.hostAddrJson,
+                                    preview.roomSecret,
+                                    preview.project.repoId,
+                                    spec.masterAudioHash,
+                                    destBlob.absolutePath,
+                                ),
+                            )
+                        }.getOrNull()
+                        fRes?.optBoolean("ok", false) == true
+                    } else false
                 }
                 if (fetched && destBlob.isFile) {
                     val audioFileName = MepRepo.safeFileName(spec.masterAudioName ?: "master_audio.mp3")
@@ -214,7 +252,13 @@ object MepP2pSync : MepTransport {
         )
         val claimed = repo.claimPart(saved.repoId, partId, idInfo.editorId, idInfo.displayName)
         MepSession.focusPart(masterProjectId, partId)
+        activeRepos[claimed.repoId] = repo
 
+        // 1. Primary: Cloudflare sync (claims part, downloads existing commits, opens WebSocket)
+        MepCloudSync.sendPartClaim(repo, claimed, partId, idInfo.editorId, idInfo.displayName)
+        MepCloudSync.resumeRoomAsync(repo, claimed)
+
+        // 2. Best-effort P2P
         if (ensureStarted(repo)) {
             MepP2pNative.nativeRegisterLocalRepo(claimed.repoId, repo.repoFolder(claimed.repoId).absolutePath, claimed.roomSecret)
             trackActiveRoom(repo, claimed)
@@ -255,6 +299,7 @@ object MepP2pSync : MepTransport {
     }
 
     fun broadcastPresenceNow(project: MepProject, identity: MepIdentity, activePartId: String?) {
+        MepCloudSync.sendPresence(project, identity, activePartId)
         scope.launch {
             broadcastEnvelope(
                 project,
@@ -273,6 +318,7 @@ object MepP2pSync : MepTransport {
     }
 
     fun broadcastChat(project: MepProject, msg: MepChatMessage) {
+        MepCloudSync.sendChat(activeRepos[project.repoId], project, msg)
         scope.launch {
             broadcastEnvelope(
                 project,
@@ -285,6 +331,7 @@ object MepP2pSync : MepTransport {
     }
 
     fun broadcastComment(project: MepProject, action: String, note: MepReviewNote) {
+        MepCloudSync.sendComment(activeRepos[project.repoId], project, action, note)
         scope.launch {
             broadcastEnvelope(
                 project,
@@ -298,6 +345,7 @@ object MepP2pSync : MepTransport {
     }
 
     fun broadcastPartClaim(project: MepProject, partId: String, editorId: String, editorName: String) {
+        MepCloudSync.sendPartClaim(activeRepos[project.repoId], project, partId, editorId, editorName)
         scope.launch {
             broadcastEnvelope(
                 project,
@@ -309,6 +357,18 @@ object MepP2pSync : MepTransport {
                 },
             )
         }
+    }
+
+    suspend fun pushCommitWithProgress(
+        repo: MepRepo,
+        project: MepProject,
+        commit: MepCommit,
+        onProgress: ((String, Float?) -> Unit)? = null,
+    ): Result<Boolean> {
+        activeRepos[project.repoId] = repo
+        val cloudRes = MepCloudSync.pushCommitWithProgress(repo, project, commit, onProgress)
+        broadcastCommit(project, commit)
+        return cloudRes
     }
 
     fun broadcastCommit(project: MepProject, commit: MepCommit) {
@@ -325,6 +385,7 @@ object MepP2pSync : MepTransport {
     }
 
     fun broadcastManifest(project: MepProject) {
+        MepCloudSync.sendManifest(activeRepos[project.repoId], project)
         scope.launch {
             broadcastEnvelope(
                 project,

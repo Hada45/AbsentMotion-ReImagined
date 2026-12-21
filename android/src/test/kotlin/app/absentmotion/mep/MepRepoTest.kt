@@ -369,4 +369,87 @@ class MepRepoTest {
         assertEquals(c1.hash, approvedEmbed.node[MEP_COMMIT_ATTR])
         assertTrue(approvedEmbed.node.child("scene")!!.toString().contains("OldShape"))
     }
+
+    @Test
+    fun liveCloudSyncRoundTripAndWebSocketDelivery() {
+        if (System.getProperty("mep.liveCloud") != "true") return
+        val repoA = MepRepo(temp.newFolder("cloud-host"))
+        val repoB = MepRepo(temp.newFolder("cloud-guest"))
+        repoA.setDisplayName("HostPC")
+        repoB.setDisplayName("GuestHP")
+
+        val master = emptyScene(totalTime = 10_000)
+        val projA = repoA.createFromProject(
+            "p-cloud-host",
+            master,
+            hostName = "HostPC",
+            partRanges = MepRepo.rangesFromDurationsSec(listOf(5, 5)),
+            published = true,
+        )
+
+        val pub = kotlinx.coroutines.runBlocking { MepCloudSync.publishRoom(repoA, projA) }
+        assertTrue("publishRoom failed: ${pub.exceptionOrNull()}", pub.isSuccess)
+
+        // Lookup by short Room Code ONLY
+        val snap = kotlinx.coroutines.runBlocking { MepCloudSync.lookupRoom(projA.roomCode) }.getOrThrow()
+        assertEquals(projA.roomCode, snap.roomCode)
+        assertEquals(2, snap.manifest.parts.size)
+
+        val projB = repoB.saveJoinedRemoteProject(snap.manifest, "p-cloud-guest", snap.roomSecret, "", "")
+
+        // Connect Host WebSocket to Cloudflare Durable Object
+        MepCloudSync.ensureConnected(repoA, projA)
+        Thread.sleep(2500)
+        assertTrue("WebSocket did not connect", MepCloudSync.connected.value)
+
+        // Guest commits a 700 KB binary media blob (2 chunks) and pushes with progress
+        val imgFile = File(temp.root, "bird_700k.jpg")
+        val raw = ByteArray(700 * 1024) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+        imgFile.writeBytes(raw)
+        val partScene = emptyScene(totalTime = 5_000).add(
+            Layer(
+                XmlNode(
+                    "shape",
+                    linkedMapOf(
+                        "id" to "77",
+                        "label" to "bird_700k.jpg",
+                        "startTime" to "0",
+                        "endTime" to "2000",
+                        "fillType" to "media",
+                        "fillImage" to imgFile.toURI().toString(),
+                    ),
+                ),
+            ),
+        )
+        val commit = repoB.commitPart(
+            projB.repoId,
+            "part-01",
+            partScene,
+            repoB.localIdentity().editorId,
+            "GuestHP",
+            "v1 bird 700KB",
+        )
+        val progressEvents = ArrayList<String>()
+        val push = kotlinx.coroutines.runBlocking {
+            MepCloudSync.pushCommitWithProgress(repoB, projB, commit) { stage, prog ->
+                progressEvents += "$stage:$prog"
+            }
+        }
+        assertTrue("pushCommitWithProgress failed: ${push.exceptionOrNull()}", push.isSuccess)
+        assertTrue("Expected upload progress callbacks", progressEvents.isNotEmpty())
+
+        // Verify Host receives commit + 700KB blob automatically over WebSocket!
+        val blobHash = commit.blobs.first().hash
+        var received = false
+        for (i in 0 until 20) {
+            Thread.sleep(500)
+            if (repoA.loadCommit(projA.repoId, commit.hash) != null && repoA.blobStore(projA.repoId).exists(blobHash)) {
+                received = true
+                break
+            }
+        }
+        assertTrue("Host did not auto-receive commit & 700KB blob over WebSocket", received)
+        val hostBlob = repoA.blobStore(projA.repoId).fileOf(blobHash)!!
+        assertEquals(raw.size.toLong(), hostBlob.length())
+    }
 }

@@ -19,8 +19,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -107,6 +109,11 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
     }
     var qrOpen by remember { mutableStateOf(false) }
     val p2pConnected by MepP2pSync.connected.collectAsState()
+    val cloudConnected by app.absentmotion.mep.MepCloudSync.connected.collectAsState()
+    val syncActivity = MepSession.syncActivities[state.projectId]
+    var commitUploading by remember { mutableStateOf(false) }
+    var commitStage by remember { mutableStateOf("") }
+    var commitProgress by remember { mutableStateOf<Float?>(null) }
     var activeTab by remember { mutableIntStateOf(0) }
     var commitTarget by remember { mutableStateOf<MepPartSlot?>(null) }
     var commitMessage by remember { mutableStateOf("") }
@@ -234,8 +241,8 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
         val target = commitTarget!!
         val p = project
         AppDialog(
-            onDismissRequest = { commitTarget = null },
-            onClose = { commitTarget = null },
+            onDismissRequest = { if (!commitUploading) commitTarget = null },
+            onClose = { if (!commitUploading) commitTarget = null },
             title = { Text("${stringResource(R.string.mep_hub_commit)} • ${target.label}") },
             containerColor = Am.Field,
             titleContentColor = Am.OnDark,
@@ -243,14 +250,63 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
             text = {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("${MepRepo.formatTimeRange(target.startMs, target.endMs)} • rev #${target.revisionCount + 1}", color = Am.Caption, fontSize = 12.sp)
-                    MepTextInput(commitMessage, { commitMessage = it }, stringResource(R.string.mep_hub_commit_hint))
+                    if (!commitUploading) {
+                        MepTextInput(commitMessage, { commitMessage = it }, stringResource(R.string.mep_hub_commit_hint))
+                    } else {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(Am.PanelInset)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = Am.Accent,
+                                    strokeWidth = 2.dp,
+                                )
+                                Text(
+                                    commitStage.ifEmpty { "Uploading commit..." },
+                                    color = Am.OnDark,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            val prog = commitProgress
+                            if (prog != null) {
+                                LinearProgressIndicator(
+                                    progress = { prog.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                                    color = Am.Accent,
+                                    trackColor = Am.Button,
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                                    color = Am.Accent,
+                                    trackColor = Am.Button,
+                                )
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
-                DialogPill(stringResource(R.string.mep_hub_commit), primary = true, editor = true) {
+                DialogPill(
+                    if (commitUploading) "Uploading..." else stringResource(R.string.mep_hub_commit),
+                    primary = true,
+                    editor = true,
+                ) {
+                    if (commitUploading) return@DialogPill
                     val msg = commitMessage
-                    commitTarget = null
-                    commitMessage = ""
+                    commitUploading = true
+                    commitStage = "Packing media & scene..."
+                    commitProgress = null
                     scope.launch {
                         busy = true
                         try {
@@ -268,19 +324,38 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                             }
                             val reloaded = repo.load(p.repoId)
                             setProject(reloaded)
-                            if (reloaded != null) MepP2pSync.broadcastCommit(reloaded, commit)
-                            Toast.makeText(context, "Committed ${target.label} (${commit.hash.take(6)})", Toast.LENGTH_SHORT).show()
+                            var cloudOk = false
+                            var cloudErr: String? = null
+                            if (reloaded != null) {
+                                commitStage = "Uploading to Cloud..."
+                                val pushRes = MepP2pSync.pushCommitWithProgress(repo, reloaded, commit) { stage, prog ->
+                                    commitStage = stage
+                                    commitProgress = prog
+                                }
+                                cloudOk = pushRes.isSuccess
+                                cloudErr = pushRes.exceptionOrNull()?.message
+                            }
+                            commitTarget = null
+                            commitMessage = ""
+                            if (cloudOk) {
+                                Toast.makeText(context, "Committed & synced ${target.label} (${commit.hash.take(6)})", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Saved locally (${commit.hash.take(6)}), cloud pending: ${cloudErr ?: "offline"}", Toast.LENGTH_LONG).show()
+                            }
                         } catch (t: Throwable) {
                             Toast.makeText(context, t.message ?: "Commit failed", Toast.LENGTH_LONG).show()
                         } finally {
+                            commitUploading = false
+                            commitStage = ""
+                            commitProgress = null
                             busy = false
                         }
                     }
                 }
             },
-            dismissButton = {
-                DialogPill(stringResource(R.string.cancel), primary = false, editor = true) { commitTarget = null }
-            },
+            dismissButton = if (!commitUploading) {
+                { DialogPill(stringResource(R.string.cancel), primary = false, editor = true) { commitTarget = null } }
+            } else null,
         )
     }
 
@@ -431,17 +506,17 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
             textContentColor = Am.OnDark,
             text = {
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    MepQrCard(p.shareCode)
+                    MepQrCard(p.roomCode)
                     Text(
-                        if (p.roomTicket.isNotEmpty()) "P2P Ticket ready (QUIC + Auto-Relay)" else "Local code only",
-                        color = if (p.roomTicket.isNotEmpty()) StatusApproved else Am.Caption,
+                        if (cloudConnected) "Cloud Sync ready (24/7 Async)" else if (p.roomTicket.isNotEmpty()) "P2P Ticket ready" else "Room code ready",
+                        color = if (cloudConnected || p.roomTicket.isNotEmpty()) StatusApproved else Am.Caption,
                         fontSize = 11.sp,
                     )
                 }
             },
             confirmButton = {
-                DialogPill("Copy Ticket", primary = true, editor = true) {
-                    clipboard.setText(AnnotatedString(p.shareCode))
+                DialogPill("Copy Code", primary = true, editor = true) {
+                    clipboard.setText(AnnotatedString(p.roomCode))
                     Toast.makeText(context, context.getString(R.string.mep_hub_room_copied), Toast.LENGTH_SHORT).show()
                     qrOpen = false
                 }
@@ -471,8 +546,13 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Box(Modifier.size(7.dp).clip(CircleShape).background(StatusApproved))
-                        Text("$onlineCount online", color = Am.OnDark, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(if (cloudConnected || p2pConnected) StatusApproved else StatusOpen))
+                        if (syncActivity?.active == true) {
+                            CircularProgressIndicator(Modifier.size(10.dp), color = Am.Accent, strokeWidth = 1.6.dp)
+                            Text(syncActivity.label.ifEmpty { "Syncing" }, color = Am.Accent, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        } else {
+                            Text("$onlineCount online", color = Am.OnDark, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        }
                         if (unreadCount > 0) {
                             Box(Modifier.size(6.dp).clip(CircleShape).background(Am.Accent))
                         }
@@ -499,7 +579,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                             .clip(RoundedCornerShape(8.dp))
                             .background(Am.PanelInset)
                             .clickable {
-                                clipboard.setText(AnnotatedString(currentProject.shareCode))
+                                clipboard.setText(AnnotatedString(currentProject.roomCode))
                                 Toast.makeText(context, context.getString(R.string.mep_hub_room_copied), Toast.LENGTH_SHORT).show()
                             }
                             .padding(horizontal = 10.dp, vertical = 7.dp),
@@ -511,7 +591,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                 Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(if (p2pConnected && currentProject.roomTicket.isNotEmpty()) StatusApproved else StatusOpen),
+                                    .background(if (cloudConnected || (p2pConnected && currentProject.roomTicket.isNotEmpty())) StatusApproved else StatusOpen),
                             )
                             Text(
                                 currentProject.roomCode,
@@ -1270,9 +1350,8 @@ internal fun MepHostSetupBar(state: EditorState, modifier: Modifier = Modifier) 
                                 MepP2pSync.hostPublishRoom(repo, base)
                             }
                             state.edit { s -> s.withoutBookmarks().withBookmarks(published.parts.map { it.startMs }) }
-                            clipboard.setText(AnnotatedString(published.shareCode))
-                            val label = if (published.roomTicket.isNotEmpty()) "P2P Ticket copied" else "${published.roomCode} copied"
-                            Toast.makeText(context, "Published • $label", Toast.LENGTH_LONG).show()
+                            clipboard.setText(AnnotatedString(published.roomCode))
+                            Toast.makeText(context, "Published • ${published.roomCode} copied", Toast.LENGTH_LONG).show()
                         } finally {
                             publishing = false
                         }
