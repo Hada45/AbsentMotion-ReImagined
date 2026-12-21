@@ -287,7 +287,17 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
                 Presence(parentMenuOpen) { ParentMenu(state) { parentMenuOpen = false } }
             }
             Spacer(Modifier.width(6.dp))
-            TopButton(ChromeIcons.Trash, stringResource(R.string.topbar_delete_layer), color, cell.enterFade()) { act { state.deleteSelected() } }
+            val deleteContext = androidx.compose.ui.platform.LocalContext.current
+            TopButton(ChromeIcons.Trash, stringResource(R.string.topbar_delete_layer), color, cell.enterFade()) {
+                act {
+                    val sel = state.selectedLayer
+                    if (sel != null && app.absentmotion.mep.MepSession.isLayerProtectedForGuest(state.projectId, sel)) {
+                        android.widget.Toast.makeText(deleteContext, "Layer terkunci (Master Audio / Part lain)", android.widget.Toast.LENGTH_SHORT).show()
+                    } else {
+                        state.deleteSelected()
+                    }
+                }
+            }
             Spacer(Modifier.width(6.dp))
             TopButton(ChromeIcons.More, stringResource(R.string.topbar_layer_menu), color, cell.enterFade()) { act { layerMenuOpen = true } }
         }

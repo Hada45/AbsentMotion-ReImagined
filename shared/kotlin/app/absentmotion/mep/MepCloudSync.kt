@@ -439,6 +439,37 @@ object MepCloudSync {
         }
     }
 
+    fun sendRequest(repo: MepRepo?, project: MepProject, req: MepPartRequest) {
+        if (project.roomSecret.isEmpty()) return
+        scope.launch {
+            runCatching {
+                val res = httpJson("POST", "${baseUrl()}/v1/rooms/${enc(project.roomCode)}/requests", project.roomSecret, req.toJson().toString())
+                if (!res.optBoolean("ok", false) && repo != null) {
+                    publishRoom(repo, project)
+                    httpJson("POST", "${baseUrl()}/v1/rooms/${enc(project.roomCode)}/requests", project.roomSecret, req.toJson().toString())
+                }
+            }
+        }
+    }
+
+    fun sendCommentPolicy(repo: MepRepo?, project: MepProject, partId: String, editorId: String, policy: MepCommentPolicy) {
+        if (project.roomSecret.isEmpty()) return
+        scope.launch {
+            runCatching {
+                val body = JSONObject()
+                    .put("partId", partId)
+                    .put("editorId", editorId)
+                    .put("policy", policy.name)
+                    .toString()
+                val res = httpJson("POST", "${baseUrl()}/v1/rooms/${enc(project.roomCode)}/comment-policy", project.roomSecret, body)
+                if (!res.optBoolean("ok", false) && repo != null) {
+                    publishRoom(repo, project)
+                    httpJson("POST", "${baseUrl()}/v1/rooms/${enc(project.roomCode)}/comment-policy", project.roomSecret, body)
+                }
+            }
+        }
+    }
+
     suspend fun downloadBlobWithProgress(
         roomCode: String,
         roomSecret: String,

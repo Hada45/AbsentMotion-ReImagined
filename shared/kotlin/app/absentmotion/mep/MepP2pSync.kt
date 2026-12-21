@@ -397,6 +397,15 @@ object MepP2pSync : MepTransport {
         }
     }
 
+    fun broadcastRequest(project: MepProject, req: MepPartRequest) {
+        MepCloudSync.sendRequest(activeRepos[project.repoId], project, req)
+        broadcastManifest(project)
+    }
+
+    fun broadcastCommentPolicy(project: MepProject, partId: String, editorId: String, policy: MepCommentPolicy) {
+        MepCloudSync.sendCommentPolicy(activeRepos[project.repoId], project, partId, editorId, policy)
+    }
+
     private fun trackActiveRoom(repo: MepRepo, project: MepProject) {
         if (project.roomSecret.isEmpty()) return
         secretToRepo[project.roomSecret] = project.repoId

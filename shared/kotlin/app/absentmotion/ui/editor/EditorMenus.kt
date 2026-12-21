@@ -218,6 +218,16 @@ internal fun LayerMenu(state: EditorState, position: PopupPositionProvider = Rig
     }
     val saveElement = rememberSaveToMyElements(state)
     MenuPopup(position, onDismiss) {
+        val selLayer = state.selectedLayer
+        val mepProj = app.absentmotion.mep.MepSession.projects[state.projectId]
+        if (mepProj != null && selLayer != null && !MultiSelect.active) {
+            val layerCommentCount = mepProj.notes.count { it.layerId == selLayer.id && !it.resolved }
+            val commentLabel = if (layerCommentCount > 0) "💬 Komentari Layer ($layerCommentCount)" else "💬 Komentari Layer"
+            MenuRow(commentLabel, divider = true) {
+                onDismiss()
+                app.absentmotion.mep.MepSession.openLayerComments(state.projectId, selLayer, state.timeMs)
+            }
+        }
         if (state.selectedLayer?.link == null && !MultiSelect.active) MenuRow(stringResource(R.string.menu_save_to_my_assets)) { saveElement(onDismiss) }
         if (state.selectedLayer?.kind != "audio") {
             MenuRow(stringResource(R.string.menu_flip_horizontally)) {

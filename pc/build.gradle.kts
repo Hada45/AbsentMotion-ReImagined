@@ -243,6 +243,20 @@ if (macArch != null) tasks.matching { it.name == "createDistributable" }.configu
         check(ProcessBuilder("codesign", "--force", "--deep", "-s", "-", app.path).inheritIO().start().waitFor() == 0)
     }
 }
+if (isWindows) tasks.matching { it.name == "createDistributable" }.configureEach {
+    doLast {
+        // jpackage pulls an older 14.29 msvcp140.dll from JBR 21's java.base.jmod which crashes
+        // MSVC 14.52+ binaries (Skia/amdesktop) on std::mutex; refresh it with the host System32 VC++ DLLs.
+        val runtimeBin = layout.buildDirectory.dir("compose/binaries/main/app/AbsentMotion/runtime/bin").get().asFile
+        val sys32 = File(System.getenv("SystemRoot") ?: "C:\\Windows", "System32")
+        if (runtimeBin.isDirectory && sys32.isDirectory) {
+            listOf("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll").forEach { name ->
+                val src = File(sys32, name)
+                if (src.isFile) src.copyTo(File(runtimeBin, name), overwrite = true)
+            }
+        }
+    }
+}
 
 val renderCheck = tasks.register<JavaExec>("renderCheck") {
     dependsOn(nativeBuild, tasks.named("classes"))

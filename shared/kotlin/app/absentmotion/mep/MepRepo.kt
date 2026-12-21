@@ -58,7 +58,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
     fun findByMasterProject(masterProjectId: String): MepProject? {
         val idx = readIndex()
         val repoId = idx.optString(masterProjectId, "").takeIf { it.isNotEmpty() } ?: return null
-        return load(repoId)?.also(MepSession::bind)
+        return load(repoId)?.also { MepSession.bind(it, localIdentity().editorId) }
     }
 
     internal val baseDir: File get() = rootDir
@@ -72,7 +72,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         val normalized = normalizeRoomCode(raw)
         return listProjects().firstOrNull {
             it.roomTicket == raw || normalizeRoomCode(it.roomCode) == normalized
-        }?.also(MepSession::bind)
+        }?.also { MepSession.bind(it, localIdentity().editorId) }
     }
 
     @Synchronized
@@ -460,12 +460,14 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         val current = load(repoId) ?: return null
         val mergedNotes = (current.notes + incoming.notes).distinctBy { it.id }.sortedByDescending { it.createdAt }
         val mergedChat = (current.chat + incoming.chat).distinctBy { it.id }.sortedBy { it.createdAt }.takeLast(200)
+        val mergedRequests = (incoming.requests + current.requests).distinctBy { it.id }.sortedByDescending { it.createdAt }.take(100)
         val updated = current.copy(
             title = incoming.title,
             spec = incoming.spec,
             parts = incoming.parts,
             notes = mergedNotes,
             chat = mergedChat,
+            requests = mergedRequests,
             published = incoming.published,
             updatedAt = now(),
         )
@@ -614,9 +616,19 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
     }
 
     @Synchronized
-    fun claimPart(repoId: String, partId: String, editorId: String, editorName: String): MepProject {
+    fun claimPart(repoId: String, partId: String, editorId: String, editorName: String, forceByHost: Boolean = false): MepProject {
         val current = requireProject(repoId)
         val part = current.part(partId) ?: error("Unknown MEP part: $partId")
+        val isHost = forceByHost || editorId == current.hostId
+        if (!isHost) {
+            val ownedOther = current.parts.firstOrNull { it.assigneeId == editorId && it.id != partId }
+            if (ownedOther != null) {
+                throw IllegalStateException("Kamu sudah memegang ${ownedOther.label}. Minta izin Host untuk pindah part.")
+            }
+            if (part.assigneeId != null && part.assigneeId != editorId) {
+                throw IllegalStateException("${part.label} sudah diambil oleh ${part.assigneeName ?: "editor lain"}.")
+            }
+        }
         val ts = now()
         val updated = current.copy(
             parts = current.parts.map {
@@ -650,6 +662,206 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             partId = partId,
             now = ts,
         )
+        return updated
+    }
+
+    @Synchronized
+    fun releasePartAssignee(repoId: String, partId: String): MepProject {
+        val current = requireProject(repoId)
+        val part = current.part(partId) ?: error("Unknown MEP part: $partId")
+        val ts = now()
+        val updated = current.copy(
+            parts = current.parts.map {
+                if (it.id != partId) it
+                else it.copy(
+                    assigneeId = null,
+                    assigneeName = null,
+                    status = if (it.headCommit != null) MepPartStatus.Submitted else MepPartStatus.Open,
+                    updatedAt = ts,
+                )
+            },
+            updatedAt = ts,
+        )
+        saveProject(updated)
+        MepPresenceHub.pushNotification(repoId, "${part.label} dilepas", "Sekarang terbuka untuk editor lain", partId = partId, now = ts)
+        return updated
+    }
+
+    @Synchronized
+    fun splitPartIntoSubParts(repoId: String, partId: String, splitAtMs: Int? = null): MepProject {
+        val current = requireProject(repoId)
+        val idx = current.parts.indexOfFirst { it.id == partId }
+        if (idx < 0) error("Unknown MEP part: $partId")
+        val target = current.parts[idx]
+        if (target.durationMs < 1000) error("${target.label} terlalu pendek untuk di-split (<1 detik)")
+        val chosenSplit = splitAtMs?.takeIf { it > target.startMs + 400 && it < target.endMs - 400 }
+            ?: (target.startMs + target.durationMs / 2)
+
+        val baseLabel = target.label.trim().replace(Regex("[A-Z]$"), "").trim()
+        val existingLetters = current.parts.mapNotNull { p ->
+            val t = p.label.trim()
+            if (t.startsWith(baseLabel) && t.length == baseLabel.length + 1 && t.last() in 'A'..'Z') t.last() else null
+        }.toSet()
+        val hasLetter = target.label.trim().let { it.length > baseLabel.length && it.last() in 'A'..'Z' }
+        val firstLabel = if (hasLetter) target.label.trim() else "${baseLabel}A"
+        val usedLetters = existingLetters + firstLabel.last()
+        val nextLetter = ('A'..'Z').firstOrNull { it !in usedLetters } ?: 'Z'
+        val secondLabel = "$baseLabel$nextLetter"
+
+        val baseId = target.id.replace(Regex("[a-z]$"), "")
+        val firstId = if (hasLetter) target.id else "${baseId}a"
+        var secondId = "${baseId}${nextLetter.lowercaseChar()}"
+        var suffix = 2
+        while (current.parts.any { it.id == secondId } || secondId == firstId) {
+            secondId = "${baseId}${nextLetter.lowercaseChar()}$suffix"
+            suffix++
+        }
+
+        val ts = now()
+        val partA = target.copy(
+            id = firstId,
+            label = firstLabel,
+            endMs = chosenSplit,
+            updatedAt = ts,
+        )
+        val partB = MepPartSlot(
+            id = secondId,
+            label = secondLabel,
+            startMs = chosenSplit,
+            endMs = target.endMs,
+            assigneeId = null,
+            assigneeName = null,
+            status = MepPartStatus.Open,
+            commentPolicy = target.commentPolicy,
+            deadlineAt = target.deadlineAt,
+            updatedAt = ts,
+        )
+        val rebuilt = ArrayList<MepPartSlot>(current.parts.size + 1).apply {
+            addAll(current.parts.take(idx))
+            add(partA)
+            add(partB)
+            addAll(current.parts.drop(idx + 1))
+        }
+        val remappedNotes = if (firstId != target.id) {
+            current.notes.map { if (it.partId == target.id) it.copy(partId = firstId) else it }
+        } else current.notes
+        val updated = current.copy(parts = rebuilt, notes = remappedNotes, updatedAt = ts)
+        saveProject(updated)
+        MepPresenceHub.pushNotification(
+            repoId,
+            "${target.label} dibagi menjadi $firstLabel & $secondLabel",
+            "$secondLabel terbuka untuk editor lain",
+            partId = secondId,
+            now = ts,
+        )
+        return updated
+    }
+
+    @Synchronized
+    fun submitPartRequest(
+        repoId: String,
+        type: MepRequestType,
+        requesterId: String,
+        requesterName: String,
+        fromPartId: String,
+        targetPartId: String? = null,
+        splitAtMs: Int? = null,
+        note: String = "",
+    ): Pair<MepProject, MepPartRequest> {
+        val current = requireProject(repoId)
+        val ts = now()
+        val req = MepPartRequest(
+            id = "req-" + UUID.randomUUID().toString().replace("-", "").take(10),
+            type = type,
+            requesterId = requesterId,
+            requesterName = requesterName.ifBlank { "Editor" },
+            fromPartId = fromPartId,
+            targetPartId = targetPartId,
+            splitAtMs = splitAtMs,
+            note = note.trim(),
+            status = MepRequestStatus.Pending,
+            createdAt = ts,
+        )
+        val updated = current.copy(requests = (listOf(req) + current.requests).take(100), updatedAt = ts)
+        saveProject(updated)
+        val fromLabel = current.part(fromPartId)?.label ?: fromPartId
+        val targetLabel = targetPartId?.let { current.part(it)?.label ?: it }
+        val desc = when (type) {
+            MepRequestType.SwitchPart -> "Minta pindah $fromLabel → ${targetLabel ?: "?"}"
+            MepRequestType.ReleasePart -> "Minta lepas $fromLabel"
+            MepRequestType.SplitPart -> "Minta bagi $fromLabel (A/B)"
+        }
+        MepPresenceHub.pushNotification(repoId, "${req.requesterName}: $desc", note.ifBlank { "Menunggu persetujuan Host" }, partId = fromPartId, now = ts)
+        return updated to req
+    }
+
+    @Synchronized
+    fun resolvePartRequest(repoId: String, requestId: String, approve: Boolean): MepProject {
+        var current = requireProject(repoId)
+        val req = current.requests.firstOrNull { it.id == requestId } ?: return current
+        val ts = now()
+        if (approve) {
+            when (req.type) {
+                MepRequestType.SwitchPart -> {
+                    val targetId = req.targetPartId
+                    if (targetId != null && current.part(targetId) != null) {
+                        current = releasePartAssignee(repoId, req.fromPartId)
+                        current = claimPart(repoId, targetId, req.requesterId, req.requesterName, forceByHost = true)
+                    }
+                }
+                MepRequestType.ReleasePart -> {
+                    current = releasePartAssignee(repoId, req.fromPartId)
+                }
+                MepRequestType.SplitPart -> {
+                    if (current.part(req.fromPartId) != null) {
+                        current = splitPartIntoSubParts(repoId, req.fromPartId, req.splitAtMs)
+                    }
+                }
+            }
+        }
+        val latest = requireProject(repoId)
+        val finalProject = latest.copy(
+            requests = latest.requests.map {
+                if (it.id == requestId) it.copy(status = if (approve) MepRequestStatus.Approved else MepRequestStatus.Rejected) else it
+            },
+            updatedAt = ts,
+        )
+        saveProject(finalProject)
+        MepPresenceHub.pushNotification(
+            repoId,
+            if (approve) "Permintaan ${req.requesterName} disetujui" else "Permintaan ${req.requesterName} ditolak",
+            req.type.name,
+            partId = req.targetPartId ?: req.fromPartId,
+            now = ts,
+        )
+        return finalProject
+    }
+
+    @Synchronized
+    fun setPartCommentPolicy(repoId: String, partId: String, actorId: String, policy: MepCommentPolicy): MepProject {
+        val current = requireProject(repoId)
+        val part = current.part(partId) ?: error("Unknown MEP part: $partId")
+        if (actorId != current.hostId && actorId != part.assigneeId) {
+            throw IllegalStateException("Hanya pemilik part atau Host yang dapat mengatur izin komentar.")
+        }
+        val ts = now()
+        val updated = current.copy(
+            parts = current.parts.map { if (it.id == partId) it.copy(commentPolicy = policy, updatedAt = ts) else it },
+            updatedAt = ts,
+        )
+        saveProject(updated)
+        return updated
+    }
+
+    @Synchronized
+    fun setPartDeadline(repoId: String, partId: String, deadlineAt: Long?): MepProject {
+        val current = requireProject(repoId)
+        val ts = now()
+        val updated = current.copy(
+            parts = current.parts.map { if (it.id == partId) it.copy(deadlineAt = deadlineAt, updatedAt = ts) else it },
+            updatedAt = ts,
+        )
+        saveProject(updated)
         return updated
     }
 
@@ -703,8 +915,13 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         authorName: String,
         text: String,
         pinnedTime: Boolean = true,
+        layerId: Long? = null,
+        layerLabel: String? = null,
     ): MepProject {
         val current = requireProject(repoId)
+        if (!current.canCommentOn(partId, authorId)) {
+            throw IllegalStateException("Komentar pada part ini hanya diizinkan untuk Host.")
+        }
         val cleanText = text.trim()
         if (cleanText.isEmpty()) return current
         val ts = now()
@@ -717,13 +934,16 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             text = cleanText,
             createdAt = ts,
             pinnedTime = pinnedTime,
+            layerId = layerId,
+            layerLabel = layerLabel?.trim()?.takeIf { it.isNotEmpty() },
         )
         val updated = current.copy(notes = listOf(note) + current.notes, updatedAt = ts)
         saveProject(updated)
         val partLabel = current.part(partId)?.label ?: partId
+        val where = if (!note.layerLabel.isNullOrEmpty()) "${note.layerLabel} ($partLabel)" else partLabel
         MepPresenceHub.pushNotification(
             repoId,
-            "${note.authorName} commented on $partLabel",
+            "${note.authorName} commented on $where",
             if (pinnedTime) "@${formatTimeMs(note.timeMs)} • $cleanText" else cleanText,
             partId = partId,
             now = ts,
@@ -1370,7 +1590,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
 
     private fun saveProject(project: MepProject) {
         writeAtomically(manifestFile(project.repoId), project.toJson().toString(2))
-        MepSession.bind(project)
+        MepSession.bind(project, localIdentity().editorId)
     }
 
     private fun writeCommit(repoId: String, commit: MepCommit) {

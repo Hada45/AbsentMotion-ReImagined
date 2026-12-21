@@ -54,9 +54,11 @@ import app.absentmotion.editor.EditorState
 import app.absentmotion.export.ExportResult
 import app.absentmotion.export.formatBytes
 import app.absentmotion.mep.MepChatMessage
+import app.absentmotion.mep.MepCommentPolicy
 import app.absentmotion.mep.MepCommit
 import app.absentmotion.mep.MepNotification
 import app.absentmotion.mep.MepP2pSync
+import app.absentmotion.mep.MepPartRequest
 import app.absentmotion.mep.MepPartSlot
 import app.absentmotion.mep.MepPartStatus
 import app.absentmotion.mep.MepPeerActivity
@@ -64,6 +66,8 @@ import app.absentmotion.mep.MepPeerPresence
 import app.absentmotion.mep.MepPresenceHub
 import app.absentmotion.mep.MepProject
 import app.absentmotion.mep.MepRepo
+import app.absentmotion.mep.MepRequestStatus
+import app.absentmotion.mep.MepRequestType
 import app.absentmotion.mep.MepReviewNote
 import app.absentmotion.mep.MepSession
 import app.absentmotion.mep.MepSpecMismatchException
@@ -125,6 +129,9 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
     var chatTagPart by remember { mutableStateOf(false) }
     var durationTarget by remember { mutableStateOf<MepPartSlot?>(null) }
     var durationSecInput by remember { mutableIntStateOf(6) }
+    var revisionTarget by remember { mutableStateOf<MepPartSlot?>(null) }
+    var revisionReason by remember { mutableStateOf("") }
+    var deadlineTarget by remember { mutableStateOf<MepPartSlot?>(null) }
     var importTargetPartId by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
@@ -359,11 +366,94 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
         )
     }
 
+    if (revisionTarget != null && project != null) {
+        val target = revisionTarget!!
+        val p = project
+        AppDialog(
+            onDismissRequest = { revisionTarget = null },
+            onClose = { revisionTarget = null },
+            title = { Text("Minta Revisi • ${target.label}") },
+            containerColor = Am.Field,
+            titleContentColor = Am.OnDark,
+            textContentColor = Am.OnDark,
+            text = {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Catatan revisi akan dikirim ke editor ${target.assigneeName ?: target.label}.", color = Am.Caption, fontSize = 12.sp)
+                    MepTextInput(revisionReason, { revisionReason = it }, "Contoh: transisi menit 0:18 kurang halus...")
+                }
+            },
+            confirmButton = {
+                DialogPill("Kirim Revisi", primary = true, editor = true) {
+                    val reason = revisionReason.trim()
+                    val pinMs = state.timeMs.coerceIn(target.startMs, target.endMs)
+                    val updated = repo.requestRevision(p.repoId, target.id, pinMs, reason)
+                    setProject(updated)
+                    MepP2pSync.broadcastManifest(updated)
+                    if (reason.isNotEmpty()) {
+                        updated.notes.firstOrNull()?.let { MepP2pSync.broadcastComment(updated, "add", it) }
+                    }
+                    revisionTarget = null
+                    revisionReason = ""
+                    Toast.makeText(context, "Status ${target.label} diubah ke Revisi", Toast.LENGTH_SHORT).show()
+                }
+            },
+            dismissButton = {
+                DialogPill(stringResource(R.string.cancel), primary = false, editor = true) { revisionTarget = null }
+            },
+        )
+    }
+
+    if (deadlineTarget != null && project != null) {
+        val target = deadlineTarget!!
+        val p = project
+        val dayMs = 24L * 60L * 60L * 1000L
+        AppDialog(
+            onDismissRequest = { deadlineTarget = null },
+            onClose = { deadlineTarget = null },
+            title = { Text("Deadline • ${target.label}") },
+            containerColor = Am.Field,
+            titleContentColor = Am.OnDark,
+            textContentColor = Am.OnDark,
+            text = {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        target.deadlineAt?.let { "Saat ini: ${formatDeadlineLabel(it)}" } ?: "Belum ada tenggat waktu.",
+                        color = Am.Caption,
+                        fontSize = 12.sp,
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(1 to "+1 Hari", 3 to "+3 Hari", 7 to "+7 Hari").forEach { (days, lbl) ->
+                            SmallPill(lbl, accent = false) {
+                                val updated = repo.setPartDeadline(p.repoId, target.id, System.currentTimeMillis() + days * dayMs)
+                                setProject(updated)
+                                MepP2pSync.broadcastManifest(updated)
+                                deadlineTarget = null
+                            }
+                        }
+                    }
+                    if (target.deadlineAt != null) {
+                        SmallPill("Hapus Deadline", accent = false) {
+                            val updated = repo.setPartDeadline(p.repoId, target.id, null)
+                            setProject(updated)
+                            MepP2pSync.broadcastManifest(updated)
+                            deadlineTarget = null
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                DialogPill(stringResource(R.string.action_close), primary = true, editor = true) { deadlineTarget = null }
+            },
+        )
+    }
+
     if (commentsTarget != null && project != null) {
-        val target = commentsTarget!!
+        val target = project.part(commentsTarget!!.id) ?: commentsTarget!!
         val p = project
         val partComments = p.notes.filter { it.partId == target.id }
         val pinMs = state.timeMs.coerceIn(target.startMs, target.endMs)
+        val canManagePolicy = identity.editorId == p.hostId || identity.editorId == target.assigneeId
+        val canComment = p.canCommentOn(target.id, identity.editorId)
         AppDialog(
             onDismissRequest = { commentsTarget = null },
             onClose = { commentsTarget = null },
@@ -373,8 +463,33 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
             textContentColor = Am.OnDark,
             text = {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (canManagePolicy) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Am.PanelInset)
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Izin komentar", color = Am.Caption, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                SmallPill("Semua", accent = target.commentPolicy == MepCommentPolicy.Everyone) {
+                                    val updated = repo.setPartCommentPolicy(p.repoId, target.id, identity.editorId, MepCommentPolicy.Everyone)
+                                    setProject(updated)
+                                    MepP2pSync.broadcastCommentPolicy(updated, target.id, identity.editorId, MepCommentPolicy.Everyone)
+                                }
+                                SmallPill("Hanya Host", accent = target.commentPolicy == MepCommentPolicy.HostOnly) {
+                                    val updated = repo.setPartCommentPolicy(p.repoId, target.id, identity.editorId, MepCommentPolicy.HostOnly)
+                                    setProject(updated)
+                                    MepP2pSync.broadcastCommentPolicy(updated, target.id, identity.editorId, MepCommentPolicy.HostOnly)
+                                }
+                            }
+                        }
+                    }
                     Column(
-                        Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                        Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         if (partComments.isEmpty()) {
@@ -387,7 +502,7 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                         if (note.pinnedTime) {
                                             state.playing = false
                                             if (state.inGroup) state.leaveGroups()
-                                            MepSession.focusPart(state.projectId, target.id)
+                                            if (identity.editorId == p.hostId) MepSession.focusPart(state.projectId, target.id)
                                             state.frame = state.scene.frameAt(note.timeMs)
                                             commentsTarget = null
                                             onDismiss()
@@ -407,40 +522,53 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                             }
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!canComment) {
                         Box(
-                            Modifier
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(if (commentPinTime) Am.Accent.copy(alpha = 0.2f) else Am.PanelInset)
-                                .clickable { commentPinTime = !commentPinTime }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(10.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                "📍 " + stringResource(R.string.mep_hub_pin_time, MepRepo.formatTimeMs(pinMs)),
-                                color = if (commentPinTime) Am.Accent else Am.Caption,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
+                            Text("🔒 Komentar pada part ini dibatasi hanya untuk Host.", color = Am.Caption, fontSize = 11.sp)
                         }
-                    }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Box(Modifier.weight(1f)) {
-                            MepTextInput(commentInput, { commentInput = it }, stringResource(R.string.mep_hub_comment_hint))
-                        }
-                        SmallPill(stringResource(R.string.mep_hub_send), accent = true) {
-                            if (commentInput.isNotBlank()) {
-                                val updated = repo.addReviewNote(
-                                    repoId = p.repoId,
-                                    partId = target.id,
-                                    timeMs = pinMs,
-                                    authorId = identity.editorId,
-                                    authorName = identity.displayName,
-                                    text = commentInput,
-                                    pinnedTime = commentPinTime,
+                    } else {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (commentPinTime) Am.Accent.copy(alpha = 0.2f) else Am.PanelInset)
+                                    .clickable { commentPinTime = !commentPinTime }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    "📍 " + stringResource(R.string.mep_hub_pin_time, MepRepo.formatTimeMs(pinMs)),
+                                    color = if (commentPinTime) Am.Accent else Am.Caption,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
                                 )
-                                setProject(updated)
-                                updated.notes.firstOrNull()?.let { MepP2pSync.broadcastComment(updated, "add", it) }
-                                commentInput = ""
+                            }
+                        }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(Modifier.weight(1f)) {
+                                MepTextInput(commentInput, { commentInput = it }, stringResource(R.string.mep_hub_comment_hint))
+                            }
+                            SmallPill(stringResource(R.string.mep_hub_send), accent = true) {
+                                if (commentInput.isNotBlank()) {
+                                    runCatching {
+                                        val updated = repo.addReviewNote(
+                                            repoId = p.repoId,
+                                            partId = target.id,
+                                            timeMs = pinMs,
+                                            authorId = identity.editorId,
+                                            authorName = identity.displayName,
+                                            text = commentInput,
+                                            pinnedTime = commentPinTime,
+                                        )
+                                        setProject(updated)
+                                        updated.notes.firstOrNull()?.let { MepP2pSync.broadcastComment(updated, "add", it) }
+                                        commentInput = ""
+                                    }.onFailure { err ->
+                                        Toast.makeText(context, err.message ?: "Tidak dapat mengirim komentar", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             }
                         }
                     }
@@ -639,11 +767,81 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                     }
 
                     val isLocalHost = identity.editorId == currentProject.hostId
+                    val myOwnedPart = currentProject.partForEditor(identity.editorId)
+                    val pendingReqs = currentProject.pendingRequests
                     Column(
                         Modifier.fillMaxWidth().heightIn(max = 370.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
                         if (activeTab == 0) {
+                            // MEP Progress bar
+                            val totalParts = currentProject.parts.size.coerceAtLeast(1)
+                            val approvedParts = currentProject.approvedCount
+                            val submittedParts = currentProject.parts.count { it.headCommit != null }
+                            val progress = approvedParts.toFloat() / totalParts.toFloat()
+                            Column(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "$approvedParts/$totalParts Approved • $submittedParts/$totalParts Committed",
+                                        color = if (approvedParts == totalParts) StatusApproved else Am.OnDark,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text("${(progress * 100).toInt()}%", color = if (approvedParts == totalParts) StatusApproved else Am.Accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                                LinearProgressIndicator(
+                                    progress = { progress },
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                                    color = if (approvedParts == totalParts) StatusApproved else Am.Accent,
+                                    trackColor = Am.Button,
+                                )
+                            }
+
+                            // Pending Host Approval Requests
+                            if (isLocalHost && pendingReqs.isNotEmpty()) {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(StatusSubmitted.copy(alpha = 0.12f))
+                                        .border(1.dp, StatusSubmitted.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+                                        .padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text("Permintaan Editor (${pendingReqs.size})", color = StatusSubmitted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    pendingReqs.forEach { req ->
+                                        val fromLbl = currentProject.part(req.fromPartId)?.label ?: req.fromPartId
+                                        val toLbl = req.targetPartId?.let { currentProject.part(it)?.label ?: it }
+                                        val desc = when (req.type) {
+                                            MepRequestType.SwitchPart -> "Pindah $fromLbl → ${toLbl ?: "?"}"
+                                            MepRequestType.ReleasePart -> "Lepas $fromLbl"
+                                            MepRequestType.SplitPart -> "Bagi $fromLbl (A/B)"
+                                        }
+                                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text("${req.requesterName} • $desc", color = Am.OnDark, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                                if (req.note.isNotEmpty()) Text(req.note, color = Am.Caption, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            SmallPill("Setujui", accent = true) {
+                                                val updated = repo.resolvePartRequest(currentProject.repoId, req.id, approve = true)
+                                                setProject(updated)
+                                                MepP2pSync.broadcastManifest(updated)
+                                                state.edit { s -> s.withBookmarks(updated.parts.map { it.startMs }) }
+                                                Toast.makeText(context, "Disetujui", Toast.LENGTH_SHORT).show()
+                                            }
+                                            SmallPill("Tolak", accent = false) {
+                                                val updated = repo.resolvePartRequest(currentProject.repoId, req.id, approve = false)
+                                                setProject(updated)
+                                                MepP2pSync.broadcastManifest(updated)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             if (activePart != null) {
                                 Row(
                                     Modifier
@@ -655,56 +853,155 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        "${activePart.label} • Others dimmed",
+                                        if (isLocalHost) "${activePart.label} • Others dimmed" else "🔒 Part Anda: ${activePart.label}",
                                         color = Am.Accent,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
-                                    Text(
-                                        stringResource(R.string.mep_hub_all_parts),
-                                        color = Am.OnDark,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.clickable {
-                                            MepSession.focusPart(state.projectId, null)
-                                        },
-                                    )
+                                    if (isLocalHost) {
+                                        Text(
+                                            stringResource(R.string.mep_hub_all_parts),
+                                            color = Am.OnDark,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.clickable {
+                                                MepSession.focusPart(state.projectId, null)
+                                            },
+                                        )
+                                    }
                                 }
                             }
 
                             currentProject.parts.forEach { part ->
                                 val isFocused = focusedPartId == part.id
+                                val isMine = part.assigneeId == identity.editorId
                                 val commentCount = currentProject.notes.count { it.partId == part.id && !it.resolved }
+                                val hasPendingForPart = pendingReqs.any { it.requesterId == identity.editorId && (it.targetPartId == part.id || it.fromPartId == part.id) }
                                 SimplePartRow(
                                     part = part,
                                     isFocused = isFocused,
                                     isHost = isLocalHost,
+                                    isMine = isMine,
+                                    guestHasPart = !isLocalHost && myOwnedPart != null,
+                                    hasPendingRequest = hasPendingForPart,
                                     commentCount = commentCount,
                                     enabled = !busy,
-                                    onFocus = {
+                                    onPrimaryAction = {
                                         if (state.inGroup) state.leaveGroups()
-                                        if (isFocused) {
-                                            MepSession.focusPart(state.projectId, null)
-                                            MepP2pSync.broadcastPresenceNow(currentProject, identity, null)
-                                        } else {
-                                            val claimed = repo.claimPart(currentProject.repoId, part.id, identity.editorId, identity.displayName)
-                                            setProject(claimed)
-                                            MepP2pSync.broadcastPartClaim(claimed, part.id, identity.editorId, identity.displayName)
-                                            MepP2pSync.broadcastPresenceNow(claimed, identity, part.id)
-                                            MepSession.focusPart(state.projectId, part.id)
-                                            state.playing = false
-                                            state.frame = state.scene.frameAt(part.startMs)
-                                            onDismiss()
+                                        when {
+                                            isLocalHost -> {
+                                                if (isFocused) {
+                                                    MepSession.focusPart(state.projectId, null)
+                                                    MepP2pSync.broadcastPresenceNow(currentProject, identity, null)
+                                                } else {
+                                                    MepSession.focusPart(state.projectId, part.id)
+                                                    MepP2pSync.broadcastPresenceNow(currentProject, identity, part.id)
+                                                    state.playing = false
+                                                    state.frame = state.scene.frameAt(part.startMs)
+                                                    onDismiss()
+                                                }
+                                            }
+                                            isMine -> {
+                                                state.playing = false
+                                                state.frame = state.scene.frameAt(part.startMs)
+                                                onDismiss()
+                                            }
+                                            myOwnedPart == null && part.assigneeId == null -> {
+                                                runCatching {
+                                                    val claimed = repo.claimPart(currentProject.repoId, part.id, identity.editorId, identity.displayName)
+                                                    setProject(claimed)
+                                                    MepP2pSync.broadcastPartClaim(claimed, part.id, identity.editorId, identity.displayName)
+                                                    MepP2pSync.broadcastPresenceNow(claimed, identity, part.id)
+                                                    state.playing = false
+                                                    state.frame = state.scene.frameAt(part.startMs)
+                                                    onDismiss()
+                                                }.onFailure { err ->
+                                                    Toast.makeText(context, err.message ?: "Tidak dapat mengambil part", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                            myOwnedPart != null && part.assigneeId == null -> {
+                                                val (updated, req) = repo.submitPartRequest(
+                                                    repoId = currentProject.repoId,
+                                                    type = MepRequestType.SwitchPart,
+                                                    requesterId = identity.editorId,
+                                                    requesterName = identity.displayName,
+                                                    fromPartId = myOwnedPart.id,
+                                                    targetPartId = part.id,
+                                                )
+                                                setProject(updated)
+                                                MepP2pSync.broadcastRequest(updated, req)
+                                                Toast.makeText(context, "Permintaan pindah ke ${part.label} dikirim ke Host", Toast.LENGTH_SHORT).show()
+                                            }
+                                            else -> {
+                                                Toast.makeText(context, "${part.label} sudah dipegang ${part.assigneeName ?: "editor lain"}", Toast.LENGTH_SHORT).show()
+                                            }
                                         }
                                     },
                                     onComments = {
                                         commentInput = ""
                                         commentsTarget = part
                                     },
+                                    onToggleCommentPolicy = {
+                                        val next = if (part.commentPolicy == MepCommentPolicy.Everyone) MepCommentPolicy.HostOnly else MepCommentPolicy.Everyone
+                                        runCatching {
+                                            val updated = repo.setPartCommentPolicy(currentProject.repoId, part.id, identity.editorId, next)
+                                            setProject(updated)
+                                            MepP2pSync.broadcastCommentPolicy(updated, part.id, identity.editorId, next)
+                                            Toast.makeText(context, if (next == MepCommentPolicy.HostOnly) "Komentar ${part.label}: Hanya Host" else "Komentar ${part.label}: Semua Orang", Toast.LENGTH_SHORT).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(context, err.message ?: "Gagal mengubah izin", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onSplitSubPart = {
+                                        val playMs = state.timeMs.takeIf { it > part.startMs + 400 && it < part.endMs - 400 }
+                                        if (isLocalHost) {
+                                            runCatching {
+                                                val updated = repo.splitPartIntoSubParts(currentProject.repoId, part.id, playMs)
+                                                setProject(updated)
+                                                MepP2pSync.broadcastManifest(updated)
+                                                state.edit { s -> s.withBookmarks(updated.parts.map { it.startMs }) }
+                                                Toast.makeText(context, "${part.label} berhasil dibagi (A/B)", Toast.LENGTH_SHORT).show()
+                                            }.onFailure { err ->
+                                                Toast.makeText(context, err.message ?: "Gagal membagi part", Toast.LENGTH_SHORT).show()
+                                            }
+                                        } else {
+                                            val (updated, req) = repo.submitPartRequest(
+                                                repoId = currentProject.repoId,
+                                                type = MepRequestType.SplitPart,
+                                                requesterId = identity.editorId,
+                                                requesterName = identity.displayName,
+                                                fromPartId = part.id,
+                                                splitAtMs = playMs,
+                                            )
+                                            setProject(updated)
+                                            MepP2pSync.broadcastRequest(updated, req)
+                                            Toast.makeText(context, "Permintaan bagi ${part.label} (A/B) dikirim ke Host", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onReleaseOrRequest = {
+                                        if (isLocalHost) {
+                                            val updated = repo.releasePartAssignee(currentProject.repoId, part.id)
+                                            setProject(updated)
+                                            MepP2pSync.broadcastManifest(updated)
+                                            Toast.makeText(context, "${part.label} dilepas", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            val (updated, req) = repo.submitPartRequest(
+                                                repoId = currentProject.repoId,
+                                                type = MepRequestType.ReleasePart,
+                                                requesterId = identity.editorId,
+                                                requesterName = identity.displayName,
+                                                fromPartId = part.id,
+                                            )
+                                            setProject(updated)
+                                            MepP2pSync.broadcastRequest(updated, req)
+                                            Toast.makeText(context, "Permintaan lepas ${part.label} dikirim ke Host", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
                                     onSetDuration = {
                                         durationSecInput = (part.durationMs / 1000).coerceAtLeast(1)
                                         durationTarget = part
                                     },
+                                    onSetDeadline = { deadlineTarget = part },
                                     onCommit = {
                                         commitMessage = "v${part.revisionCount + 1}: "
                                         commitTarget = part
@@ -716,6 +1013,10 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                             setProject(updated)
                                             MepP2pSync.broadcastManifest(updated)
                                         }
+                                    },
+                                    onRequestRevision = {
+                                        revisionReason = ""
+                                        revisionTarget = part
                                     },
                                     onExport = {
                                         if (part.headCommit == null) {
@@ -1002,14 +1303,22 @@ private fun SimplePartRow(
     part: MepPartSlot,
     isFocused: Boolean,
     isHost: Boolean,
+    isMine: Boolean,
+    guestHasPart: Boolean,
+    hasPendingRequest: Boolean,
     commentCount: Int,
     enabled: Boolean,
-    onFocus: () -> Unit,
+    onPrimaryAction: () -> Unit,
     onComments: () -> Unit,
+    onToggleCommentPolicy: () -> Unit,
+    onSplitSubPart: () -> Unit,
+    onReleaseOrRequest: () -> Unit,
     onSetDuration: () -> Unit,
+    onSetDeadline: () -> Unit,
     onCommit: () -> Unit,
     onHistory: () -> Unit,
     onApprove: () -> Unit,
+    onRequestRevision: () -> Unit,
     onExport: () -> Unit,
     onImport: () -> Unit,
     onDelete: (() -> Unit)?,
@@ -1022,20 +1331,25 @@ private fun SimplePartRow(
         MepPartStatus.Revision -> StatusRevision
         MepPartStatus.Approved -> StatusApproved
     }
+    val deadlineText = part.deadlineAt?.let { formatDeadlineLabel(it) }
+    val deadlineOverdue = part.deadlineAt != null && part.deadlineAt < System.currentTimeMillis() && part.status != MepPartStatus.Approved
     Row(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(if (isFocused) Am.Accent.copy(alpha = 0.12f) else Am.PanelInset)
-            .border(1.dp, if (isFocused) Am.Accent.copy(alpha = 0.65f) else Color.Transparent, RoundedCornerShape(10.dp))
+            .background(if (isFocused || isMine) Am.Accent.copy(alpha = 0.12f) else Am.PanelInset)
+            .border(1.dp, if (isFocused || isMine) Am.Accent.copy(alpha = 0.65f) else Color.Transparent, RoundedCornerShape(10.dp))
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
         Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(part.label, color = Am.OnDark, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (part.commentPolicy == MepCommentPolicy.HostOnly) {
+                    Text("🔒", fontSize = 9.sp)
+                }
                 if (commentCount > 0) {
                     Box(
                         Modifier
@@ -1047,6 +1361,21 @@ private fun SimplePartRow(
                         Text("💬 $commentCount", color = StatusClaimed, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
+                if (deadlineText != null && part.status != MepPartStatus.Approved) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background((if (deadlineOverdue) StatusRevision else StatusSubmitted).copy(alpha = 0.18f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            deadlineText,
+                            color = if (deadlineOverdue) StatusRevision else StatusSubmitted,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
             }
             Text(
                 buildString {
@@ -1054,19 +1383,37 @@ private fun SimplePartRow(
                     append(" (${(part.durationMs / 1000).coerceAtLeast(1)}s)")
                     part.assigneeName?.let { append(" • ").append(it) }
                     if (part.revisionCount > 0) append(" • v${part.revisionCount}")
+                    if (part.status == MepPartStatus.Revision) append(" • Revisi")
                 },
-                color = Am.Caption,
+                color = if (part.status == MepPartStatus.Revision) StatusRevision else Am.Caption,
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        SmallPill(
-            label = stringResource(if (isFocused) R.string.mep_hub_active else R.string.mep_hub_focus),
-            accent = isFocused,
-            enabled = enabled,
-            onClick = onFocus,
-        )
+        if (isHost) {
+            SmallPill(
+                label = stringResource(if (isFocused) R.string.mep_hub_active else R.string.mep_hub_focus),
+                accent = isFocused,
+                enabled = enabled,
+                onClick = onPrimaryAction,
+            )
+        } else {
+            val pillLabel = when {
+                isMine -> "Part Anda"
+                hasPendingRequest -> "Menunggu"
+                guestHasPart && part.assigneeId == null -> "Minta Pindah"
+                !guestHasPart && part.assigneeId == null -> "Ambil"
+                else -> "Diambil"
+            }
+            val pillEnabled = enabled && !hasPendingRequest && (isMine || part.assigneeId == null)
+            SmallPill(
+                label = pillLabel,
+                accent = isMine,
+                enabled = pillEnabled,
+                onClick = onPrimaryAction,
+            )
+        }
         Box {
             Box(
                 Modifier
@@ -1083,16 +1430,35 @@ private fun SimplePartRow(
                 containerColor = Am.Button,
             ) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_comments) + if (commentCount > 0) " ($commentCount)" else "", color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onComments() })
-                if (isHost) {
-                    DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_set_duration), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onSetDuration() })
+                if (isHost || isMine) {
+                    val policyLabel = if (part.commentPolicy == MepCommentPolicy.HostOnly) "Izin Komentar: Hanya Host → Semua" else "Izin Komentar: Semua → Hanya Host"
+                    DropdownMenuItem(text = { Text(policyLabel, color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onToggleCommentPolicy() })
                 }
-                DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_commit), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onCommit() })
+                if (isHost) {
+                    DropdownMenuItem(text = { Text("Bagi Part (A/B)", color = Am.Accent, fontSize = 13.sp) }, onClick = { menuOpen = false; onSplitSubPart() })
+                    DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_set_duration), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onSetDuration() })
+                    DropdownMenuItem(text = { Text("Atur Deadline", color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onSetDeadline() })
+                } else if (isMine) {
+                    DropdownMenuItem(text = { Text("Minta Bagi Part (A/B)", color = Am.Accent, fontSize = 13.sp) }, onClick = { menuOpen = false; onSplitSubPart() })
+                    DropdownMenuItem(text = { Text("Minta Lepas Part", color = StatusSubmitted, fontSize = 13.sp) }, onClick = { menuOpen = false; onReleaseOrRequest() })
+                }
+                if (isHost || isMine) {
+                    DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_commit), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onCommit() })
+                }
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_history), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onHistory() })
                 if (isHost && part.headCommit != null && (part.status != MepPartStatus.Approved || part.approvedCommit != part.headCommit)) {
                     DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_approve), color = StatusApproved, fontSize = 13.sp) }, onClick = { menuOpen = false; onApprove() })
                 }
+                if (isHost && part.headCommit != null) {
+                    DropdownMenuItem(text = { Text("Minta Revisi", color = StatusRevision, fontSize = 13.sp) }, onClick = { menuOpen = false; onRequestRevision() })
+                }
+                if (isHost && part.assigneeId != null) {
+                    DropdownMenuItem(text = { Text("Lepas Editor", color = StatusSubmitted, fontSize = 13.sp) }, onClick = { menuOpen = false; onReleaseOrRequest() })
+                }
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_export_part) + " .abspart", color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onExport() })
-                DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_import_part), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onImport() })
+                if (isHost || isMine) {
+                    DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_import_part), color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onImport() })
+                }
                 if (isHost && onDelete != null) {
                     DropdownMenuItem(text = { Text("Delete", color = StatusRevision, fontSize = 13.sp) }, onClick = { menuOpen = false; onDelete() })
                 }
@@ -1210,8 +1576,18 @@ private fun PartCommentCard(note: MepReviewNote, onSeek: () -> Unit, onToggleRes
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(note.authorName, color = Am.OnDark, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                if (!note.layerLabel.isNullOrEmpty()) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Am.Accent.copy(alpha = 0.2f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    ) {
+                        Text(note.layerLabel, color = Am.Accent, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 if (note.pinnedTime) {
                     Box(
                         Modifier
@@ -1425,4 +1801,175 @@ private fun MepTextInput(value: String, onValueChange: (String) -> Unit, placeho
             modifier = Modifier.fillMaxWidth(),
         )
     }
+}
+
+private fun formatDeadlineLabel(deadlineAt: Long): String {
+    val diffMs = deadlineAt - System.currentTimeMillis()
+    if (diffMs <= 0L) return "⚠ Terlambat"
+    val hours = diffMs / (60L * 60L * 1000L)
+    return if (hours >= 24L) "⏳ ${hours / 24L}h lagi" else "⏳ ${hours.coerceAtLeast(1L)}j lagi"
+}
+
+@Composable
+internal fun MepLayerCommentsDialog(state: EditorState) {
+    val target = MepSession.layerCommentTarget ?: return
+    if (target.masterProjectId != state.projectId) return
+    val context = LocalContext.current
+    val repo = remember(state.store) { MepRepo(state.store) }
+    var project by remember(target.masterProjectId, MepSession.projects[target.masterProjectId]) {
+        mutableStateOf(MepSession.projects[target.masterProjectId] ?: repo.findByMasterProject(target.masterProjectId))
+    }
+    val currentProject = project ?: run {
+        MepSession.layerCommentTarget = null
+        return
+    }
+    val identity = remember(repo) { repo.localIdentity() }
+    val part = currentProject.part(target.partId) ?: currentProject.partAt(target.timeMs) ?: currentProject.parts.firstOrNull()
+    val partId = part?.id ?: target.partId
+    val canManagePolicy = identity.editorId == currentProject.hostId || (part?.assigneeId != null && part.assigneeId == identity.editorId)
+    val canComment = currentProject.canCommentOn(partId, identity.editorId)
+    val layerNotes = currentProject.notes.filter { it.layerId == target.layerId }
+    var input by remember(target.layerId) { mutableStateOf("") }
+    var pinTime by remember(target.layerId) { mutableStateOf(true) }
+
+    fun update(next: MepProject) {
+        project = next
+        MepSession.bind(next, identity.editorId)
+    }
+
+    AppDialog(
+        onDismissRequest = { MepSession.layerCommentTarget = null },
+        onClose = { MepSession.layerCommentTarget = null },
+        title = { Text("💬 ${target.layerLabel}") },
+        containerColor = Am.Field,
+        titleContentColor = Am.OnDark,
+        textContentColor = Am.OnDark,
+        text = {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    buildString {
+                        append(part?.label ?: partId)
+                        append(" • @")
+                        append(MepRepo.formatTimeMs(target.timeMs))
+                        if (part?.commentPolicy == MepCommentPolicy.HostOnly) append(" • 🔒 Hanya Host")
+                    },
+                    color = Am.Caption,
+                    fontSize = 11.sp,
+                )
+                if (canManagePolicy && part != null) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Am.PanelInset)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Siapa boleh komentar?", color = Am.Caption, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            SmallPill("Semua", accent = part.commentPolicy == MepCommentPolicy.Everyone) {
+                                val updated = repo.setPartCommentPolicy(currentProject.repoId, part.id, identity.editorId, MepCommentPolicy.Everyone)
+                                update(updated)
+                                MepP2pSync.broadcastCommentPolicy(updated, part.id, identity.editorId, MepCommentPolicy.Everyone)
+                            }
+                            SmallPill("Hanya Host", accent = part.commentPolicy == MepCommentPolicy.HostOnly) {
+                                val updated = repo.setPartCommentPolicy(currentProject.repoId, part.id, identity.editorId, MepCommentPolicy.HostOnly)
+                                update(updated)
+                                MepP2pSync.broadcastCommentPolicy(updated, part.id, identity.editorId, MepCommentPolicy.HostOnly)
+                            }
+                        }
+                    }
+                }
+                Column(
+                    Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (layerNotes.isEmpty()) {
+                        Text("Belum ada komentar untuk layer ini.", color = Am.Caption, fontSize = 12.sp)
+                    } else {
+                        layerNotes.forEach { note ->
+                            PartCommentCard(
+                                note = note,
+                                onSeek = {
+                                    if (note.pinnedTime) {
+                                        state.playing = false
+                                        state.frame = state.scene.frameAt(note.timeMs)
+                                        MepSession.layerCommentTarget = null
+                                    }
+                                },
+                                onToggleResolve = {
+                                    val updated = repo.resolveReviewNote(currentProject.repoId, note.id, !note.resolved)
+                                    update(updated)
+                                    updated.notes.firstOrNull { it.id == note.id }?.let { MepP2pSync.broadcastComment(updated, "resolve", it) }
+                                },
+                                onDelete = {
+                                    val updated = repo.deleteReviewNote(currentProject.repoId, note.id)
+                                    update(updated)
+                                    MepP2pSync.broadcastComment(updated, "delete", note)
+                                },
+                            )
+                        }
+                    }
+                }
+                if (!canComment) {
+                    Box(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Am.PanelInset).padding(10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("🔒 Pemilik part membatasi komentar hanya untuk Host.", color = Am.Caption, fontSize = 11.sp)
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(if (pinTime) Am.Accent.copy(alpha = 0.2f) else Am.PanelInset)
+                                .clickable { pinTime = !pinTime }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                "📍 @${MepRepo.formatTimeMs(target.timeMs)}",
+                                color = if (pinTime) Am.Accent else Am.Caption,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(Modifier.weight(1f)) {
+                            MepTextInput(input, { input = it }, "Tulis komentar untuk layer ini...")
+                        }
+                        SmallPill(stringResource(R.string.mep_hub_send), accent = true) {
+                            if (input.isNotBlank()) {
+                                runCatching {
+                                    val updated = repo.addReviewNote(
+                                        repoId = currentProject.repoId,
+                                        partId = partId,
+                                        timeMs = target.timeMs,
+                                        authorId = identity.editorId,
+                                        authorName = identity.displayName,
+                                        text = input,
+                                        pinnedTime = pinTime,
+                                        layerId = target.layerId,
+                                        layerLabel = target.layerLabel,
+                                    )
+                                    update(updated)
+                                    updated.notes.firstOrNull()?.let { MepP2pSync.broadcastComment(updated, "add", it) }
+                                    input = ""
+                                }.onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Tidak dapat mengirim komentar", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            DialogPill(stringResource(R.string.action_close), primary = true, editor = true) {
+                MepSession.layerCommentTarget = null
+            }
+        },
+    )
 }

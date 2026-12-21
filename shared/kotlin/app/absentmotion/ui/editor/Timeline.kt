@@ -510,6 +510,7 @@ fun Timeline(state: EditorState, modifier: Modifier = Modifier) {
             DesktopTimelineMenu(view)
             DesktopTimelineRename(view)
         }
+        MepLayerCommentsDialog(state)
     }
 }
 
@@ -572,17 +573,28 @@ private fun DesktopTimelineMenu(view: TimelineView) {
     Box(Modifier.offset { IntOffset(at.x.roundToInt(), at.y.roundToInt()) }) {
         DropdownMenu(expanded = true, onDismissRequest = { view.menuAt = null }, containerColor = Am.Field) {
             fun close(action: () -> Unit) { view.menuAt = null; action() }
+            val mepProj = app.absentmotion.mep.MepSession.projects[state.projectId]
+            val guestProtected = layer != null && app.absentmotion.mep.MepSession.isLayerProtectedForGuest(state.projectId, layer)
+            if (id != null && layer != null && mepProj != null && !MultiSelect.active) {
+                val layerCommentCount = mepProj.notes.count { it.layerId == layer.id && !it.resolved }
+                val commentTitle = if (layerCommentCount > 0) "💬 Komentari Layer ($layerCommentCount)" else "💬 Komentari Layer"
+                DropdownMenuItem(
+                    colors = menuColors,
+                    text = { Text(commentTitle, fontSize = 14.sp) },
+                    onClick = { close { app.absentmotion.mep.MepSession.openLayerComments(state.projectId, layer, state.timeMs) } },
+                )
+            }
             if (id != null) {
-                DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.timeline_cut), fontSize = 14.sp) }, onClick = { close { state.copySelected(); state.deleteChosen() } })
+                DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.timeline_cut), fontSize = 14.sp) }, enabled = !guestProtected, onClick = { close { state.copySelected(); state.deleteChosen() } })
                 DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.crash_copy), fontSize = 14.sp) }, onClick = { close { state.copySelected() } })
             }
             DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.downloader_paste), fontSize = 14.sp) }, enabled = state.canPaste, onClick = { close { state.pasteLayer() } })
-            if (id != null) DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.menu_paste_style), fontSize = 14.sp) }, enabled = state.canPaste, onClick = { close { styleAt = at } },
+            if (id != null) DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.menu_paste_style), fontSize = 14.sp) }, enabled = state.canPaste && !guestProtected, onClick = { close { styleAt = at } },
                 trailingIcon = { Icon(ChromeIcons.ChevronRight, null, Modifier.size(16.dp), tint = Am.OnDarkDim) })
             if (id != null) {
-                DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.home_duplicate), fontSize = 14.sp) }, onClick = { close { state.duplicateChosen() } })
-                DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.timeline_split), fontSize = 14.sp) }, onClick = { close { state.split() } })
-                DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.delete), fontSize = 14.sp) }, onClick = { close { state.deleteChosen() } })
+                DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.home_duplicate), fontSize = 14.sp) }, enabled = !guestProtected, onClick = { close { state.duplicateChosen() } })
+                DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.timeline_split), fontSize = 14.sp) }, enabled = !guestProtected, onClick = { close { state.split() } })
+                DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.delete), fontSize = 14.sp) }, enabled = !guestProtected, onClick = { close { state.deleteChosen() } })
                 if (MultiSelect.active && MultiSelect.ids.size > 1) DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.structure_group), fontSize = 14.sp) }, onClick = { close { scope.launch { state.groupLayersCentred(MultiSelect.ids) } } })
                 if (MultiSelect.active && MultiSelect.ids.size > 1) DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.multi_stretch_timing), fontSize = 14.sp) }, enabled = state.chosenLayers.any { it.endTime > it.startTime }, onClick = { close { state.playing = false; stretch = MultiSelect.ids } })
                 if (layer?.isEditableGroup == true && !MultiSelect.active) DropdownMenuItem(colors = menuColors, text = { Text(stringResource(R.string.layer_tool_edit_group), fontSize = 14.sp) }, onClick = { close { state.enterGroup(id) } })
@@ -2460,6 +2472,49 @@ private fun DrawScope.drawMepPartsOverlay(
             }
             if (activeEndX < size.width) {
                 drawRect(dimColor, Offset(activeEndX, top), Size(size.width - activeEndX, height))
+            }
+            // ±500ms transition handshake zone at part start/end
+            val overlapColor = Color(0xFF38BDF8).copy(alpha = 0.14f)
+            val overlapBorder = Color(0xFF38BDF8).copy(alpha = 0.45f)
+            if (active.startMs > 0) {
+                val leadStartX = time.x((active.startMs - 500).coerceAtLeast(0).toFloat()).coerceIn(leftBound, size.width)
+                if (activeStartX > leadStartX) {
+                    drawRect(overlapColor, Offset(leadStartX, top), Size(activeStartX - leadStartX, height))
+                    drawLine(overlapBorder, Offset(leadStartX, top), Offset(leadStartX, size.height), lineW)
+                }
+            }
+            val tailEndX = time.x((active.endMs + 500).toFloat()).coerceIn(leftBound, size.width)
+            if (tailEndX > activeEndX) {
+                drawRect(overlapColor, Offset(activeEndX, top), Size(tailEndX - activeEndX, height))
+                drawLine(overlapBorder, Offset(tailEndX, top), Offset(tailEndX, size.height), lineW)
+            }
+        }
+        // Layer comment badges (💬 N) directly on timeline layer bars
+        val layerNotesCount = HashMap<Long, Int>()
+        for (note in mep.notes) {
+            val lid = note.layerId
+            if (lid != null && !note.resolved) {
+                layerNotesCount[lid] = (layerNotesCount[lid] ?: 0) + 1
+            }
+        }
+        if (layerNotesCount.isNotEmpty()) {
+            val badgeStyle = styles.ruler.copy(color = Color.White, fontSize = 9.sp)
+            val rowH = RowHeight.toPx()
+            for (row in view.layers.indices) {
+                val layer = view.layers[row]
+                val cnt = layerNotesCount[layer.id] ?: continue
+                val rowY = view.rowTop(row)
+                if (rowY + rowH < top || rowY > size.height) continue
+                val sx = time.x(layer.startTime.toFloat())
+                val ex = time.x(layer.endTime.toFloat())
+                if (ex < leftBound || sx > size.width) continue
+                val layout = measurer.measure("💬 $cnt", badgeStyle, maxLines = 1)
+                val bw = layout.size.width + padX * 1.6f
+                val bh = layout.size.height + padY * 1.4f
+                val bx = (ex - bw - 4.dp.toPx()).coerceIn(max(sx + 4.dp.toPx(), leftBound + 4.dp.toPx()), (size.width - bw - 4.dp.toPx()).coerceAtLeast(leftBound))
+                val by = rowY + (rowH - bh) / 2f
+                drawRoundRect(Color(0xE60284C7), Offset(bx, by), Size(bw, bh), CornerRadius(chipRadius))
+                drawText(layout, topLeft = Offset(bx + padX * 0.8f, by + padY * 0.7f))
             }
         }
         for (part in mep.parts) {

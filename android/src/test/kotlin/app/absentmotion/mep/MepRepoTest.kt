@@ -7,6 +7,7 @@ import app.absentmotion.model.XmlNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
@@ -451,5 +452,77 @@ class MepRepoTest {
         assertTrue("Host did not auto-receive commit & 700KB blob over WebSocket", received)
         val hostBlob = repoA.blobStore(projA.repoId).fileOf(blobHash)!!
         assertEquals(raw.size.toLong(), hostBlob.length())
+    }
+
+    @Test
+    fun partLockSwitchRequestSubPartSplitLayerCommentsAndPolicy() {
+        val repo = MepRepo(temp.newFolder("mep-governance"))
+        val master = emptyScene(totalTime = 24_000)
+        val proj = repo.createFromProject(
+            "p990",
+            master,
+            hostName = "Host",
+            partRanges = MepRepo.rangesFromDurationsSec(listOf(6, 6, 6, 6)),
+        )
+
+        // Guest claims Part 3
+        val claimed = repo.claimPart(proj.repoId, "part-03", "ed-guest1", "Rina")
+        assertEquals("ed-guest1", claimed.part("part-03")?.assigneeId)
+
+        // Guest cannot switch directly to Part 4 without Host permission
+        var blocked = false
+        try {
+            repo.claimPart(proj.repoId, "part-04", "ed-guest1", "Rina")
+        } catch (_: IllegalStateException) {
+            blocked = true
+        }
+        assertTrue("Guest must not directly switch parts without Host approval", blocked)
+
+        // Guest requests Part 3 -> Part 4 switch, Host approves
+        val (_, switchReq) = repo.submitPartRequest(
+            proj.repoId,
+            MepRequestType.SwitchPart,
+            "ed-guest1",
+            "Rina",
+            fromPartId = "part-03",
+            targetPartId = "part-04",
+        )
+        val afterSwitch = repo.resolvePartRequest(proj.repoId, switchReq.id, approve = true)
+        assertNull(afterSwitch.part("part-03")?.assigneeId)
+        assertEquals("ed-guest1", afterSwitch.part("part-04")?.assigneeId)
+        assertEquals(MepRequestStatus.Approved, afterSwitch.requests.first { it.id == switchReq.id }.status)
+
+        // Sub-part split: Part 3 -> Part 3A & Part 3B, then Part 3A -> Part 3A & Part 3C (Part 4 untouched)
+        val split1 = repo.splitPartIntoSubParts(proj.repoId, "part-03", splitAtMs = 15_000)
+        assertEquals(listOf("Part 1", "Part 2", "Part 3A", "Part 3B", "Part 4"), split1.parts.map { it.label })
+        assertEquals(12_000 to 15_000, split1.parts[2].startMs to split1.parts[2].endMs)
+        assertEquals(15_000 to 18_000, split1.parts[3].startMs to split1.parts[3].endMs)
+
+        val split2 = repo.splitPartIntoSubParts(proj.repoId, split1.parts[2].id, splitAtMs = 13_500)
+        assertEquals(listOf("Part 1", "Part 2", "Part 3A", "Part 3C", "Part 3B", "Part 4"), split2.parts.map { it.label })
+
+        // Part owner sets comment policy on Part 4 to HostOnly
+        val restricted = repo.setPartCommentPolicy(proj.repoId, "part-04", "ed-guest1", MepCommentPolicy.HostOnly)
+        assertEquals(MepCommentPolicy.HostOnly, restricted.part("part-04")?.commentPolicy)
+
+        // Another guest cannot comment on Part 4 layer
+        var commentBlocked = false
+        try {
+            repo.addReviewNote(proj.repoId, "part-04", 19_000, "ed-other", "Budi", "Halo", layerId = 99L, layerLabel = "Bird")
+        } catch (_: IllegalStateException) {
+            commentBlocked = true
+        }
+        assertTrue("Other guest must be blocked when commentPolicy is HostOnly", commentBlocked)
+
+        // Host CAN comment directly on a layer in Part 4
+        val withLayerNote = repo.addReviewNote(proj.repoId, "part-04", 19_500, proj.hostId, "Host", "Efek glow mantap", layerId = 99L, layerLabel = "Bird")
+        val note = withLayerNote.notes.first()
+        assertEquals(99L, note.layerId)
+        assertEquals("Bird", note.layerLabel)
+
+        // Deadline persistence
+        val dl = System.currentTimeMillis() + 86_400_000L
+        val withDeadline = repo.setPartDeadline(proj.repoId, "part-04", dl)
+        assertEquals(dl, withDeadline.part("part-04")?.deadlineAt)
     }
 }

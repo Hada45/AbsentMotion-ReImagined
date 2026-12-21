@@ -57,6 +57,79 @@ enum class MepPartStatus {
     }
 }
 
+enum class MepCommentPolicy {
+    Everyone,
+    HostOnly;
+
+    companion object {
+        fun parse(raw: String?): MepCommentPolicy =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: Everyone
+    }
+}
+
+enum class MepRequestType {
+    SwitchPart,
+    ReleasePart,
+    SplitPart;
+
+    companion object {
+        fun parse(raw: String?): MepRequestType =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: SwitchPart
+    }
+}
+
+enum class MepRequestStatus {
+    Pending,
+    Approved,
+    Rejected;
+
+    companion object {
+        fun parse(raw: String?): MepRequestStatus =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: Pending
+    }
+}
+
+data class MepPartRequest(
+    val id: String,
+    val type: MepRequestType,
+    val requesterId: String,
+    val requesterName: String,
+    val fromPartId: String,
+    val targetPartId: String? = null,
+    val splitAtMs: Int? = null,
+    val note: String = "",
+    val status: MepRequestStatus = MepRequestStatus.Pending,
+    val createdAt: Long,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("type", type.name)
+        put("requesterId", requesterId)
+        put("requesterName", requesterName)
+        put("fromPartId", fromPartId)
+        if (targetPartId != null) put("targetPartId", targetPartId)
+        if (splitAtMs != null) put("splitAtMs", splitAtMs)
+        if (note.isNotEmpty()) put("note", note)
+        put("status", status.name)
+        put("createdAt", createdAt)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject): MepPartRequest = MepPartRequest(
+            id = o.getString("id"),
+            type = MepRequestType.parse(o.optString("type", "SwitchPart")),
+            requesterId = o.optString("requesterId", ""),
+            requesterName = o.optString("requesterName", "Editor"),
+            fromPartId = o.optString("fromPartId", ""),
+            targetPartId = o.optString("targetPartId", "").takeIf { it.isNotEmpty() },
+            splitAtMs = if (o.has("splitAtMs") && !o.isNull("splitAtMs")) o.optInt("splitAtMs") else null,
+            note = o.optString("note", ""),
+            status = MepRequestStatus.parse(o.optString("status", "Pending")),
+            createdAt = o.optLong("createdAt", 0L),
+        )
+    }
+}
+
 data class MepPartSlot(
     val id: String,
     val label: String,
@@ -68,6 +141,8 @@ data class MepPartSlot(
     val headCommit: String? = null,
     val approvedCommit: String? = null,
     val revisionCount: Int = 0,
+    val commentPolicy: MepCommentPolicy = MepCommentPolicy.Everyone,
+    val deadlineAt: Long? = null,
     val updatedAt: Long = 0L,
 ) {
     val durationMs: Int get() = (endMs - startMs).coerceAtLeast(0)
@@ -83,6 +158,8 @@ data class MepPartSlot(
         if (headCommit != null) put("headCommit", headCommit)
         if (approvedCommit != null) put("approvedCommit", approvedCommit)
         put("revisionCount", revisionCount)
+        if (commentPolicy != MepCommentPolicy.Everyone) put("commentPolicy", commentPolicy.name)
+        if (deadlineAt != null) put("deadlineAt", deadlineAt)
         put("updatedAt", updatedAt)
     }
 
@@ -98,6 +175,8 @@ data class MepPartSlot(
             headCommit = o.optString("headCommit", "").takeIf { it.isNotEmpty() },
             approvedCommit = o.optString("approvedCommit", "").takeIf { it.isNotEmpty() },
             revisionCount = o.optInt("revisionCount", 0).coerceAtLeast(0),
+            commentPolicy = MepCommentPolicy.parse(o.optString("commentPolicy", "Everyone")),
+            deadlineAt = if (o.has("deadlineAt") && !o.isNull("deadlineAt")) o.optLong("deadlineAt").takeIf { it > 0L } else null,
             updatedAt = o.optLong("updatedAt", 0L),
         )
     }
@@ -113,6 +192,8 @@ data class MepReviewNote(
     val createdAt: Long,
     val resolved: Boolean = false,
     val pinnedTime: Boolean = true,
+    val layerId: Long? = null,
+    val layerLabel: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -124,6 +205,8 @@ data class MepReviewNote(
         put("createdAt", createdAt)
         put("resolved", resolved)
         put("pinnedTime", pinnedTime)
+        if (layerId != null) put("layerId", layerId)
+        if (!layerLabel.isNullOrEmpty()) put("layerLabel", layerLabel)
     }
 
     companion object {
@@ -137,6 +220,8 @@ data class MepReviewNote(
             createdAt = o.optLong("createdAt", 0L),
             resolved = o.optBoolean("resolved", false),
             pinnedTime = o.optBoolean("pinnedTime", true),
+            layerId = if (o.has("layerId") && !o.isNull("layerId")) o.optLong("layerId") else null,
+            layerLabel = o.optString("layerLabel", "").takeIf { it.isNotEmpty() },
         )
     }
 }
@@ -263,12 +348,26 @@ data class MepProject(
     val parts: List<MepPartSlot>,
     val notes: List<MepReviewNote> = emptyList(),
     val chat: List<MepChatMessage> = emptyList(),
+    val requests: List<MepPartRequest> = emptyList(),
     val published: Boolean = true,
     val createdAt: Long,
     val updatedAt: Long,
 ) {
     fun part(partId: String): MepPartSlot? = parts.firstOrNull { it.id == partId }
 
+    fun partForEditor(editorId: String): MepPartSlot? = parts.firstOrNull { it.assigneeId == editorId }
+
+    fun partAt(timeMs: Int): MepPartSlot? =
+        parts.firstOrNull { timeMs in it.startMs until it.endMs } ?: parts.lastOrNull { timeMs >= it.startMs } ?: parts.firstOrNull()
+
+    fun canCommentOn(partId: String, editorId: String): Boolean {
+        val p = part(partId) ?: return true
+        if (p.commentPolicy == MepCommentPolicy.Everyone) return true
+        return editorId == hostId || (p.assigneeId != null && p.assigneeId == editorId)
+    }
+
+    val pendingRequests: List<MepPartRequest> get() = requests.filter { it.status == MepRequestStatus.Pending }
+    val approvedCount: Int get() = parts.count { it.status == MepPartStatus.Approved }
     val shareCode: String get() = roomTicket.ifBlank { roomCode }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -286,6 +385,7 @@ data class MepProject(
         put("parts", JSONArray().apply { parts.forEach { put(it.toJson()) } })
         put("notes", JSONArray().apply { notes.forEach { put(it.toJson()) } })
         put("chat", JSONArray().apply { chat.forEach { put(it.toJson()) } })
+        if (requests.isNotEmpty()) put("requests", JSONArray().apply { requests.forEach { put(it.toJson()) } })
         put("published", published)
         put("createdAt", createdAt)
         put("updatedAt", updatedAt)
@@ -302,6 +402,9 @@ data class MepProject(
             val chatArr = o.optJSONArray("chat") ?: JSONArray()
             val chat = ArrayList<MepChatMessage>(chatArr.length())
             for (i in 0 until chatArr.length()) chat += MepChatMessage.fromJson(chatArr.getJSONObject(i))
+            val reqArr = o.optJSONArray("requests") ?: JSONArray()
+            val requests = ArrayList<MepPartRequest>(reqArr.length())
+            for (i in 0 until reqArr.length()) requests += MepPartRequest.fromJson(reqArr.getJSONObject(i))
             return MepProject(
                 repoId = o.getString("repoId"),
                 masterProjectId = o.getString("masterProjectId"),
@@ -316,6 +419,7 @@ data class MepProject(
                 parts = parts.sortedBy { it.startMs },
                 notes = notes.sortedByDescending { it.createdAt },
                 chat = chat.sortedBy { it.createdAt },
+                requests = requests.sortedByDescending { it.createdAt },
                 published = o.optBoolean("published", true),
                 createdAt = o.optLong("createdAt", 0L),
                 updatedAt = o.optLong("updatedAt", 0L),

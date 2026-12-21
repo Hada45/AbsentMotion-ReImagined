@@ -249,6 +249,9 @@ export class MepRoom extends DurableObject {
       for (const m of [...(cur.chat || []), ...(incoming.chat || [])]) if (m && m.id) chatMap.set(m.id, m);
       incoming.notes = Array.from(notesMap.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       incoming.chat = Array.from(chatMap.values()).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).slice(-200);
+      if (!Array.isArray(incoming.requests) && Array.isArray(cur.requests)) {
+        incoming.requests = cur.requests;
+      }
       const now = Date.now();
       incoming.updatedAt = now;
       this.ctx.storage.sql.exec(
@@ -329,6 +332,16 @@ export class MepRoom extends DurableObject {
       const note = body?.note;
       if (!note || !note.id) return json({ ok: false, error: "Invalid comment" }, 400);
       const cur = JSON.parse(auth.meta.manifest_json);
+      if (action === "add") {
+        const targetPart = (cur.parts || []).find((p) => p.id === note.partId);
+        if (targetPart && targetPart.commentPolicy === "HostOnly") {
+          const isHost = note.authorId && note.authorId === cur.hostId;
+          const isOwner = note.authorId && targetPart.assigneeId && note.authorId === targetPart.assigneeId;
+          if (!isHost && !isOwner) {
+            return json({ ok: false, error: "Comments on this part are restricted to Host only" }, 403);
+          }
+        }
+      }
       let notes = Array.isArray(cur.notes) ? cur.notes : [];
       if (action === "delete") {
         notes = notes.filter((n) => n.id !== note.id);
@@ -348,11 +361,72 @@ export class MepRoom extends DurableObject {
       return json({ ok: true, id: note.id });
     }
 
+    // Part switch / release / split request: POST /v1/rooms/:code/requests
+    if (rest.length === 1 && rest[0] === "requests" && request.method === "POST") {
+      const reqObj = await request.json().catch(() => null);
+      if (!reqObj || !reqObj.id || !reqObj.type || !reqObj.requesterId) {
+        return json({ ok: false, error: "Invalid request payload" }, 400);
+      }
+      const cur = JSON.parse(auth.meta.manifest_json);
+      const reqs = Array.isArray(cur.requests) ? cur.requests : [];
+      if (!reqs.some((r) => r.id === reqObj.id)) {
+        reqs.unshift(reqObj);
+      }
+      cur.requests = reqs.slice(0, 100);
+      cur.updatedAt = Date.now();
+      this.ctx.storage.sql.exec(
+        "UPDATE room_meta SET manifest_json = ?, updated_at = ? WHERE id = 1",
+        JSON.stringify(cur),
+        cur.updatedAt
+      );
+      this._broadcast({ type: "manifest_update", manifest: cur });
+      return json({ ok: true, id: reqObj.id });
+    }
+
+    // Part comment policy update: POST /v1/rooms/:code/comment-policy
+    if (rest.length === 1 && rest[0] === "comment-policy" && request.method === "POST") {
+      const body = await request.json().catch(() => null);
+      if (!body || !body.partId || !body.policy) return json({ ok: false, error: "Invalid policy" }, 400);
+      const cur = JSON.parse(auth.meta.manifest_json);
+      const target = (cur.parts || []).find((p) => p.id === body.partId);
+      if (!target) return json({ ok: false, error: "Part not found" }, 404);
+      const actor = body.editorId || "";
+      if (actor !== cur.hostId && actor !== target.assigneeId) {
+        return json({ ok: false, error: "Only the part owner or Host can change comment permissions" }, 403);
+      }
+      const now = Date.now();
+      cur.parts = (cur.parts || []).map((p) =>
+        p.id === body.partId ? { ...p, commentPolicy: body.policy, updatedAt: now } : p
+      );
+      cur.updatedAt = now;
+      this.ctx.storage.sql.exec(
+        "UPDATE room_meta SET manifest_json = ?, updated_at = ? WHERE id = 1",
+        JSON.stringify(cur),
+        now
+      );
+      this._broadcast({ type: "manifest_update", manifest: cur });
+      return json({ ok: true, manifest: cur });
+    }
+
     // Part claim: POST /v1/rooms/:code/claim
     if (rest.length === 1 && rest[0] === "claim" && request.method === "POST") {
       const body = await request.json().catch(() => null);
       if (!body || !body.partId || !body.editorId) return json({ ok: false, error: "Invalid claim" }, 400);
       const cur = JSON.parse(auth.meta.manifest_json);
+      const isHost = body.editorId === cur.hostId;
+      const target = (cur.parts || []).find((p) => p.id === body.partId);
+      if (!target) return json({ ok: false, error: "Part not found" }, 404);
+      if (!isHost) {
+        const ownedOther = (cur.parts || []).find(
+          (p) => p.assigneeId === body.editorId && p.id !== body.partId
+        );
+        if (ownedOther) {
+          return json({ ok: false, error: "Already assigned to " + ownedOther.label + ". Request a switch from Host." }, 403);
+        }
+        if (target.assigneeId && target.assigneeId !== body.editorId) {
+          return json({ ok: false, error: target.label + " is already claimed by " + (target.assigneeName || "another editor") }, 409);
+        }
+      }
       const now = Date.now();
       cur.parts = (cur.parts || []).map((p) => {
         if (p.id !== body.partId) return p;
