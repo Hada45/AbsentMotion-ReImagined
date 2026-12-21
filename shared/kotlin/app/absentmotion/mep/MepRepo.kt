@@ -1148,8 +1148,8 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
     }
 
     fun extractPartScene(masterScene: Scene, part: MepPartSlot, spec: MepSpec): Scene {
-        val container = masterScene.layers.firstOrNull { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == part.id }
-        val nested = container?.nested
+        val legacyContainer = masterScene.layers.firstOrNull { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == part.id }
+        val nested = legacyContainer?.nested
         if (nested != null) {
             val normalizedAttrs = LinkedHashMap(nested.node.attrs).apply {
                 put("title", part.label)
@@ -1168,11 +1168,20 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             return out
         }
         val overlapping = masterScene.layers
-            .filter { it.node[MEP_PART_ATTR] == null && it.kind != "audio" && it.endTime > part.startMs && it.startTime < part.endMs }
+            .filter { layer ->
+                if (layer.kind == "audio") return@filter false
+                val tag = layer.node[MEP_PART_ATTR]
+                if (tag != null) tag == part.id
+                else layer.endTime > part.startMs && layer.startTime < part.endMs
+            }
             .map { layer ->
                 val relStart = (layer.startTime - part.startMs).coerceAtLeast(0)
                 val relEnd = (layer.endTime - part.startMs).coerceIn(relStart + 1, part.durationMs.coerceAtLeast(1000))
-                layer.node.with("startTime", "$relStart").with("endTime", "$relEnd")
+                layer.node
+                    .with(MEP_PART_ATTR, null)
+                    .with(MEP_COMMIT_ATTR, null)
+                    .with("startTime", "$relStart")
+                    .with("endTime", "$relEnd")
             }
         var out = Scene(buildPartInnerScene(part, spec, overlapping))
         val uris = out.node.mediaUris()
@@ -1370,12 +1379,64 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             if (chosenHash == null) continue
             val commit = loadCommit(repoId, chosenHash) ?: continue
             if (!store.exists(commit.sceneHash)) continue
-            val existing = masterScene.layers.firstOrNull { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == part.id }
-            if (existing == null || existing.node[MEP_COMMIT_ATTR] != chosenHash) {
+            val partLayers = masterScene.layers.filter { it.node[MEP_PART_ATTR] == part.id }
+            val upToDate = if (commit.layerCount == 0) {
+                partLayers.isEmpty()
+            } else {
+                partLayers.isNotEmpty() && partLayers.all { it.node[MEP_COMMIT_ATTR] == chosenHash }
+            }
+            if (!upToDate) {
                 result += part.id
             }
         }
         return result
+    }
+
+    /**
+     * Computes pre-sync preview metadata for a dimmed/unsynced part: exact remaining download size
+     * (skipping blobs already cached locally by SHA-256), layer count, new layer delta, author & message.
+     */
+    fun computePendingSyncInfo(
+        repoId: String,
+        partId: String,
+        masterScene: Scene? = null,
+        commitOverride: MepCommit? = null,
+    ): MepPendingPartSync? {
+        val project = load(repoId) ?: return null
+        val part = project.part(partId) ?: return null
+        val commit = commitOverride ?: part.headCommit?.let { loadCommit(repoId, it) }
+        val hash = commit?.hash ?: part.headCommit ?: return null
+        val store = blobStore(repoId)
+        val appliedCount = masterScene?.layers?.count { it.node[MEP_PART_ATTR] == partId } ?: 0
+        if (commit == null) {
+            return MepPendingPartSync(
+                partId = partId,
+                commitHash = hash,
+                authorName = part.assigneeName.orEmpty(),
+                message = "v${part.revisionCount.coerceAtLeast(1)}",
+                layerCount = 0,
+                deltaLayers = 0,
+                downloadBytes = 0L,
+                totalMediaBytes = 0L,
+            )
+        }
+        val missingBlobBytes = commit.blobs
+            .distinctBy { it.hash }
+            .filterNot { store.exists(it.hash) }
+            .sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val sceneOverhead = if (store.exists(commit.sceneHash)) 0L else 4096L
+        val totalMediaBytes = commit.blobs.distinctBy { it.hash }.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val delta = if (appliedCount == 0) commit.layerCount else (commit.layerCount - appliedCount).coerceAtLeast(0)
+        return MepPendingPartSync(
+            partId = partId,
+            commitHash = commit.hash,
+            authorName = commit.authorName,
+            message = commit.message,
+            layerCount = commit.layerCount,
+            deltaLayers = delta,
+            downloadBytes = missingBlobBytes + sceneOverhead,
+            totalMediaBytes = totalMediaBytes,
+        )
     }
 
     fun materializeCommitBlobs(
@@ -1469,7 +1530,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
                 materialized[blob.portableUri] = dest.toURI().toString()
             }
 
-            val parsedPart = Scene.parse(xml).withCopiedLayerIds()
+            val parsedPart = Scene.parse(xml)
             val remappedPartNode = parsedPart.node.mapMediaUris { uri ->
                 materialized[uri] ?: resolvePortableUri(uri, store, mepMediaDir)?.also { copiedBlobs++ } ?: uri
             }
@@ -1478,19 +1539,50 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
                 current = current.withMedia(record)
             }
 
-            val innerSceneNode = buildPartInnerScene(
-                part = part,
-                spec = project.spec,
-                children = remappedPart.node.children.filter { it.name in Scene.LAYER_TAGS },
-            )
-            val existing = current.layers.firstOrNull { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == part.id }
-            val containerId = existing?.id ?: current.freeLayerId()
-            val embedLayer = buildPartEmbedLayer(containerId, part, project.spec, innerSceneNode, chosenHash)
+            // Preserve visual hidden state if user previously muted this part's visuals
+            val existingPartLayers = current.layers.filter { it.node[MEP_PART_ATTR] == part.id }
+            val wasVisuallyHidden = existingPartLayers.isNotEmpty() && existingPartLayers.all { it.hidden }
 
-            current = if (existing != null) {
-                current.update(existing.id) { embedLayer }
-            } else {
-                current.add(embedLayer, remappedPart.media)
+            // Remove previous merged layers (both flat tagged layers and any legacy embedScene container) for this part
+            for (old in existingPartLayers) {
+                current = current.remove(old.id)
+            }
+
+            // Merge part layers directly as flat native layers (NOT wrapped in an embedScene group!),
+            // remapping IDs & parent references cleanly and shifting timestamps into master timeline range.
+            val sourceLayerNodes = remappedPart.node.children.filter { it.name in Scene.LAYER_TAGS }
+            var nextId = current.freeLayerId()
+            val idMap = HashMap<Long, Long>(sourceLayerNodes.size)
+            for (child in sourceLayerNodes) {
+                val oldId = child["id"]?.toLongOrNull()
+                if (oldId != null && oldId > 0L) {
+                    idMap[oldId] = nextId++
+                }
+            }
+            for (child in sourceLayerNodes) {
+                val oldId = child["id"]?.toLongOrNull()
+                val newId = if (oldId != null && oldId > 0L) idMap[oldId] ?: nextId++ else nextId++
+                val oldParent = child["parent"]?.toLongOrNull()?.takeIf { it > 0L }
+                val mappedParent = oldParent?.let { idMap[it] }
+                val rawStart = child["startTime"]?.toIntOrNull() ?: 0
+                val rawEnd = child["endTime"]?.toIntOrNull() ?: part.durationMs.coerceAtLeast(1000)
+                val absStart = (part.startMs + rawStart).coerceAtLeast(0)
+                val absEnd = (part.startMs + rawEnd).coerceAtLeast(absStart + 1)
+                var stamped = child
+                    .with("id", "$newId")
+                    .with("startTime", "$absStart")
+                    .with("endTime", "$absEnd")
+                    .with(MEP_PART_ATTR, part.id)
+                    .with(MEP_COMMIT_ATTR, chosenHash)
+                if (mappedParent != null) {
+                    stamped = stamped.with("parent", "$mappedParent")
+                } else if (oldParent != null) {
+                    stamped = stamped.with("parent", null)
+                }
+                if (wasVisuallyHidden) {
+                    stamped = stamped.with("hidden", "true")
+                }
+                current = current.add(Layer(stamped))
             }
             merged++
         }
@@ -1845,7 +1937,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             var next = masterScene
             val targets = masterScene.layers.filter { layer ->
                 if (layer.kind == "audio") false
-                else if (layer.kind == "embedScene" && layer.node[MEP_PART_ATTR] == part.id) true
+                else if (layer.node[MEP_PART_ATTR] == part.id) true
                 else if (layer.node[MEP_PART_ATTR] == null) {
                     val mid = (layer.startTime + layer.endTime) / 2
                     mid in part.startMs until part.endMs
@@ -1855,6 +1947,29 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
                 next = next.remove(l.id)
             }
             return next
+        }
+
+        /** Toggles visual visibility (hidden="true") for all merged layers of [partId] to keep mobile preview 60fps. */
+        fun setPartVisualHidden(masterScene: Scene, partId: String, hidden: Boolean): Scene {
+            var next = masterScene
+            for (layer in masterScene.layers) {
+                if (layer.node[MEP_PART_ATTR] == partId && layer.hidden != hidden) {
+                    next = next.update(layer.id) { it.withHidden(hidden) }
+                }
+            }
+            return next
+        }
+
+        fun isPartVisuallyHidden(masterScene: Scene, partId: String): Boolean {
+            val partLayers = masterScene.layers.filter { it.node[MEP_PART_ATTR] == partId }
+            return partLayers.isNotEmpty() && partLayers.all { it.hidden }
+        }
+
+        fun formatByteSize(bytes: Long): String = when {
+            bytes <= 0L -> "~4 KB"
+            bytes < 1024L -> "${bytes} B"
+            bytes < 1024L * 1024L -> "${(bytes / 1024L).coerceAtLeast(1)} KB"
+            else -> String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0))
         }
 
         fun defaultResolveUriFile(uri: String): File? = when {

@@ -37,6 +37,17 @@ data class MepLayerCommentTarget(
     val timeMs: Int,
 )
 
+data class MepPendingPartSync(
+    val partId: String,
+    val commitHash: String,
+    val authorName: String = "",
+    val message: String = "",
+    val layerCount: Int = 0,
+    val deltaLayers: Int = 0,
+    val downloadBytes: Long = 0L,
+    val totalMediaBytes: Long = 0L,
+)
+
 object MepSession {
     val projects = mutableStateMapOf<String, MepProject>()
     val focusedPartIds = mutableStateMapOf<String, String>()
@@ -44,17 +55,27 @@ object MepSession {
     val syncActivities = mutableStateMapOf<String, MepSyncActivity>()
     val localEditorIds = mutableStateMapOf<String, String>()
     /** Dimmed other-user parts that have a newer remote commit waiting for manual "Sinkronkan" tap. */
-    val unsyncedDimmedParts = mutableStateMapOf<String, Map<String, String>>()
+    val unsyncedDimmedParts = mutableStateMapOf<String, Map<String, MepPendingPartSync>>()
     /** Active on-demand download progress (0f..1f) per partId on the timeline. */
     val syncingPartProgress = mutableStateMapOf<String, Map<String, Float>>()
+    /** Parts whose flat layers are currently collapsed in the timeline. */
+    val collapsedParts = mutableStateMapOf<String, Set<String>>()
+    /** When a part is collapsed, keep layers touching ±500ms of our active/owned part boundary visible for transitions. */
+    val transitionEdgeOnCollapse = mutableStateMapOf<String, Boolean>()
     var layerCommentTarget by mutableStateOf<MepLayerCommentTarget?>(null)
     private val _remoteCommits = MutableSharedFlow<MepRemoteCommitEvent>(extraBufferCapacity = 32)
     val remoteCommits: SharedFlow<MepRemoteCommitEvent> = _remoteCommits.asSharedFlow()
 
-    fun markPartUnsynced(masterProjectId: String, partId: String, commitHash: String) {
+    fun markPartUnsynced(masterProjectId: String, info: MepPendingPartSync) {
         val next = unsyncedDimmedParts[masterProjectId].orEmpty().toMutableMap()
-        next[partId] = commitHash
+        next[info.partId] = info
         unsyncedDimmedParts[masterProjectId] = next
+    }
+
+    fun markPartUnsynced(masterProjectId: String, partId: String, commitHash: String) {
+        val existing = unsyncedDimmedParts[masterProjectId]?.get(partId)
+        if (existing != null && existing.commitHash == commitHash) return
+        markPartUnsynced(masterProjectId, MepPendingPartSync(partId = partId, commitHash = commitHash))
     }
 
     fun clearPartUnsynced(masterProjectId: String, partId: String) {
@@ -62,6 +83,63 @@ object MepSession {
         if (partId !in cur) return
         val next = cur.toMutableMap().apply { remove(partId) }
         if (next.isEmpty()) unsyncedDimmedParts.remove(masterProjectId) else unsyncedDimmedParts[masterProjectId] = next
+    }
+
+    fun isPartCollapsed(masterProjectId: String, partId: String): Boolean =
+        partId in collapsedParts[masterProjectId].orEmpty()
+
+    fun togglePartCollapsed(masterProjectId: String, partId: String): Boolean {
+        val cur = collapsedParts[masterProjectId].orEmpty()
+        val nowCollapsed = partId !in cur
+        val next = if (nowCollapsed) cur + partId else cur - partId
+        if (next.isEmpty()) collapsedParts.remove(masterProjectId) else collapsedParts[masterProjectId] = next
+        return nowCollapsed
+    }
+
+    fun setPartCollapsed(masterProjectId: String, partId: String, collapsed: Boolean) {
+        val cur = collapsedParts[masterProjectId].orEmpty()
+        val next = if (collapsed) cur + partId else cur - partId
+        if (next.isEmpty()) collapsedParts.remove(masterProjectId) else collapsedParts[masterProjectId] = next
+    }
+
+    fun collapseOtherParts(masterProjectId: String, collapse: Boolean) {
+        val project = projects[masterProjectId] ?: return
+        if (!collapse) {
+            collapsedParts.remove(masterProjectId)
+            return
+        }
+        val otherIds = project.parts.filter { isPartDimmed(masterProjectId, it.id) }.map { it.id }.toSet()
+        if (otherIds.isEmpty()) collapsedParts.remove(masterProjectId) else collapsedParts[masterProjectId] = otherIds
+    }
+
+    fun isTransitionEdgeOnCollapse(masterProjectId: String): Boolean =
+        transitionEdgeOnCollapse[masterProjectId] ?: true
+
+    fun toggleTransitionEdgeOnCollapse(masterProjectId: String): Boolean {
+        val next = !isTransitionEdgeOnCollapse(masterProjectId)
+        transitionEdgeOnCollapse[masterProjectId] = next
+        return next
+    }
+
+    /**
+     * Controls whether [layer] appears as a timeline row when its MEP part is collapsed.
+     * Master Audio and local untagged layers are always shown; collapsed parts hide their rows
+     * except optionally layers touching the ±500ms transition boundary of the user's part(s).
+     */
+    fun shouldShowLayerInTimeline(masterProjectId: String, layer: Layer): Boolean {
+        if (layer.kind == "audio") return true
+        val partId = layer.node[MEP_PART_ATTR] ?: return true
+        if (!isPartCollapsed(masterProjectId, partId)) return true
+        if (isTransitionEdgeOnCollapse(masterProjectId)) {
+            val refs = ownedParts(masterProjectId).ifEmpty { listOfNotNull(activePart(masterProjectId)) }
+            val tol = 500
+            for (ref in refs) {
+                val nearStart = layer.endTime >= ref.startMs - tol && layer.startTime <= ref.startMs + tol
+                val nearEnd = layer.endTime >= ref.endMs - tol && layer.startTime <= ref.endMs + tol
+                if (nearStart || nearEnd) return true
+            }
+        }
+        return false
     }
 
     fun setPartSyncProgress(masterProjectId: String, partId: String, progress: Float) {
@@ -155,9 +233,7 @@ object MepSession {
         val owned = ownedParts(masterProjectId)
         val ownedIds = owned.map { it.id }.toSet()
         val partAttr = layer.node[MEP_PART_ATTR]
-        if (layer.kind == "embedScene" && partAttr != null) {
-            if (partAttr !in ownedIds) return true
-        }
+        if (partAttr != null && partAttr !in ownedIds) return true
         if (owned.isNotEmpty()) {
             val tol = 500
             val insideAnyOwned = owned.any { p ->
@@ -222,6 +298,8 @@ object MepSession {
         loopActivePart.remove(masterProjectId)
         unsyncedDimmedParts.remove(masterProjectId)
         syncingPartProgress.remove(masterProjectId)
+        collapsedParts.remove(masterProjectId)
+        transitionEdgeOnCollapse.remove(masterProjectId)
     }
 }
 

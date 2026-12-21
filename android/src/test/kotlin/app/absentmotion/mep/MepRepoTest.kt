@@ -127,17 +127,18 @@ class MepRepoTest {
         val mergedLayers = report.updatedScene.layers
         assertTrue(mergedLayers.any { it.label == "Master Song" })
         assertTrue(mergedLayers.any { it.label == "Host Watermark" })
-        val embed1 = mergedLayers.firstOrNull { it.node[MEP_PART_ATTR] == "part-01" }
-        val embed2 = mergedLayers.firstOrNull { it.node[MEP_PART_ATTR] == "part-02" }
-        assertNotNull(embed1)
-        assertNotNull(embed2)
-        assertEquals(0, embed1!!.startTime)
-        assertEquals(8_000, embed1.endTime)
-        assertEquals(8_000, embed2!!.startTime)
-        assertEquals(16_000, embed2.endTime)
-        assertEquals(1, embed1.nested!!.layers.size)
-        assertEquals(1, embed2.nested!!.layers.size)
-        val mergedUri = embed1.nested!!.layers.first().node["fillImage"]!!
+        val part1Layers = mergedLayers.filter { it.node[MEP_PART_ATTR] == "part-01" }
+        val part2Layers = mergedLayers.filter { it.node[MEP_PART_ATTR] == "part-02" }
+        assertEquals(1, part1Layers.size)
+        assertEquals(1, part2Layers.size)
+        // Merged as flat native layers (not wrapped inside embedScene groups)
+        assertFalse(part1Layers.first().kind == "embedScene")
+        assertFalse(part2Layers.first().kind == "embedScene")
+        assertEquals(0, part1Layers.first().startTime)
+        assertEquals(8_000, part1Layers.first().endTime)
+        assertEquals(8_000, part2Layers.first().startTime)
+        assertEquals(16_000, part2Layers.first().endTime)
+        val mergedUri = part1Layers.first().node["fillImage"]!!
         assertTrue(mergedUri.startsWith("file:"))
         assertFalse(mergedUri.startsWith(MEP_BLOB_SCHEME))
     }
@@ -162,8 +163,9 @@ class MepRepoTest {
 
         repo.rollbackPart(project.repoId, "part-01", c1.hash)
         val merged = repo.autoMergeIntoMaster(project.repoId, master, temp.newFolder("m4-media"))
-        val embed = merged.updatedScene.layers.first { it.node[MEP_PART_ATTR] == "part-01" }
-        assertEquals(1, embed.nested!!.layers.size)
+        val p1Merged = merged.updatedScene.layers.filter { it.node[MEP_PART_ATTR] == "part-01" }
+        assertEquals(1, p1Merged.size)
+        assertEquals("Base", p1Merged.first().label)
     }
 
     @Test
@@ -350,14 +352,27 @@ class MepRepoTest {
             partIds = setOf("part-01"),
         )
         assertEquals(1, report.mergedParts)
-        val embed = report.updatedScene.layers.first { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == "part-01" }
-        assertEquals(c2.hash, embed.node[MEP_COMMIT_ATTR])
-        val innerXml = embed.node.child("scene")!!.toString()
-        assertTrue("Expected latest BirdLayer in merged embedScene, got $innerXml", innerXml.contains("BirdLayer"))
-        assertFalse("Did not expect stale OldShape in merged embedScene", innerXml.contains("OldShape"))
+        val flatP1 = report.updatedScene.layers.filter { it.node[MEP_PART_ATTR] == "part-01" }
+        assertEquals(1, flatP1.size)
+        assertEquals(c2.hash, flatP1.first().node[MEP_COMMIT_ATTR])
+        assertEquals("BirdLayer", flatP1.first().label)
+        assertFalse("Did not expect stale OldShape in merged flat layers", flatP1.any { it.label == "OldShape" })
 
         // Once merged with latest commit hash, outdatedPartIds returns empty
         assertEquals(emptySet<String>(), repo.outdatedPartIds(project.repoId, report.updatedScene))
+
+        // Visual hide/show toggle per part
+        val hiddenScene = MepRepo.setPartVisualHidden(report.updatedScene, "part-01", true)
+        assertTrue(MepRepo.isPartVisuallyHidden(hiddenScene, "part-01"))
+        val shownScene = MepRepo.setPartVisualHidden(hiddenScene, "part-01", false)
+        assertFalse(MepRepo.isPartVisuallyHidden(shownScene, "part-01"))
+
+        // Pending sync info computes byte size & layer count accurately
+        val pendingInfo = repo.computePendingSyncInfo(project.repoId, "part-01", master)
+        assertNotNull(pendingInfo)
+        assertEquals(1, pendingInfo!!.layerCount)
+        assertEquals(1, pendingInfo.deltaLayers)
+        assertEquals("v2 bird", pendingInfo.message)
 
         // onlyApproved = true still merges the approved snapshot (v1 OldShape)
         val approvedOnly = repo.autoMergeIntoMaster(
@@ -366,9 +381,10 @@ class MepRepoTest {
             targetMediaDir = mediaDir,
             onlyApproved = true,
         )
-        val approvedEmbed = approvedOnly.updatedScene.layers.first { it.kind == "embedScene" && it.node[MEP_PART_ATTR] == "part-01" }
-        assertEquals(c1.hash, approvedEmbed.node[MEP_COMMIT_ATTR])
-        assertTrue(approvedEmbed.node.child("scene")!!.toString().contains("OldShape"))
+        val approvedFlat = approvedOnly.updatedScene.layers.filter { it.node[MEP_PART_ATTR] == "part-01" }
+        assertEquals(1, approvedFlat.size)
+        assertEquals(c1.hash, approvedFlat.first().node[MEP_COMMIT_ATTR])
+        assertEquals("OldShape", approvedFlat.first().label)
     }
 
     @Test

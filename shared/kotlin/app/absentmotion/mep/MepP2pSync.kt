@@ -524,7 +524,9 @@ object MepP2pSync : MepTransport {
                 val dimmedOther = MepSession.isPartDimmed(project.masterProjectId, commit.partId) && project.part(commit.partId)?.assigneeId != localId
                 if (dimmedOther) {
                     repo.recordRemoteCommit(repoId, commit)
-                    MepSession.markPartUnsynced(project.masterProjectId, commit.partId, commit.hash)
+                    val info = repo.computePendingSyncInfo(repoId, commit.partId, commitOverride = commit)
+                    if (info != null) MepSession.markPartUnsynced(project.masterProjectId, info)
+                    else MepSession.markPartUnsynced(project.masterProjectId, commit.partId, commit.hash)
                     return
                 }
                 scope.launch {

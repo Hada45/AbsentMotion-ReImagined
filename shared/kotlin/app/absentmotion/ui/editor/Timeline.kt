@@ -368,15 +368,24 @@ fun Timeline(state: EditorState, modifier: Modifier = Modifier) {
                 val focusedId = app.absentmotion.mep.MepSession.focusedPartIds[state.projectId]
                 val mediaDir = state.store.mediaDir(state.projectId)
                 val fontsDir = java.io.File(context.filesDir, "fonts")
-                val outdated = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    repo.outdatedPartIds(loaded.repoId, state.project, excludePartId = focusedId)
+                val (outdated, dimmedInfos) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val out = repo.outdatedPartIds(loaded.repoId, state.project, excludePartId = focusedId)
+                    val infos = ArrayList<app.absentmotion.mep.MepPendingPartSync>()
+                    for (part in loaded.parts) {
+                        val hash = part.headCommit ?: continue
+                        if (!app.absentmotion.mep.MepSession.isPartDimmed(state.projectId, part.id)) continue
+                        val partLayers = state.project.layers.filter { it.node[app.absentmotion.mep.MEP_PART_ATTR] == part.id }
+                        val upToDate = partLayers.isNotEmpty() && partLayers.all { it.node[app.absentmotion.mep.MEP_COMMIT_ATTR] == hash }
+                        if (!upToDate) {
+                            repo.computePendingSyncInfo(loaded.repoId, part.id, state.project)?.let { infos += it }
+                        }
+                    }
+                    out to infos
+                }
+                dimmedInfos.forEach { info ->
+                    app.absentmotion.mep.MepSession.markPartUnsynced(state.projectId, info)
                 }
                 val dimmedPending = outdated.filter { pid -> app.absentmotion.mep.MepSession.isPartDimmed(state.projectId, pid) }.toSet()
-                dimmedPending.forEach { pid ->
-                    loaded.part(pid)?.headCommit?.let { hash ->
-                        app.absentmotion.mep.MepSession.markPartUnsynced(state.projectId, pid, hash)
-                    }
-                }
                 val autoTargets = outdated - dimmedPending
                 if (autoTargets.isNotEmpty() && !state.inGroup) {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -416,7 +425,11 @@ fun Timeline(state: EditorState, modifier: Modifier = Modifier) {
             val partLabel = currentMep.part(ev.partId)?.label ?: ev.partId
             val focusedId = app.absentmotion.mep.MepSession.focusedPartIds[state.projectId]
             if (app.absentmotion.mep.MepSession.isPartDimmed(state.projectId, ev.partId)) {
-                app.absentmotion.mep.MepSession.markPartUnsynced(state.projectId, ev.partId, ev.commitHash)
+                val info = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    repo.computePendingSyncInfo(currentMep.repoId, ev.partId, state.project)
+                }
+                if (info != null) app.absentmotion.mep.MepSession.markPartUnsynced(state.projectId, info)
+                else app.absentmotion.mep.MepSession.markPartUnsynced(state.projectId, ev.partId, ev.commitHash)
                 android.widget.Toast.makeText(context, "${ev.authorName} update $partLabel — tekan Sinkronkan di timeline", android.widget.Toast.LENGTH_SHORT).show()
                 return@collect
             }
@@ -530,13 +543,13 @@ fun Timeline(state: EditorState, modifier: Modifier = Modifier) {
             DesktopTimelineMenu(view)
             DesktopTimelineRename(view)
         }
-        MepDimmedSyncButtons(view)
+        MepTimelineOverlays(view)
         MepLayerCommentsDialog(state)
     }
 }
 
 @Composable
-private fun MepDimmedSyncButtons(view: TimelineView) {
+private fun MepTimelineOverlays(view: TimelineView) {
     val state = view.state
     if (state.inGroup) return
     val mep = app.absentmotion.mep.MepSession.projects[state.projectId] ?: return
@@ -546,6 +559,8 @@ private fun MepDimmedSyncButtons(view: TimelineView) {
     val density = LocalDensity.current
     val unsyncedMap = app.absentmotion.mep.MepSession.unsyncedDimmedParts[state.projectId].orEmpty()
     val syncingMap = app.absentmotion.mep.MepSession.syncingPartProgress[state.projectId].orEmpty()
+    val collapsedSet = app.absentmotion.mep.MepSession.collapsedParts[state.projectId].orEmpty()
+    val active = app.absentmotion.mep.MepSession.activePart(state.projectId)
     val leftBound = if (deskLayout) view.headerWidth else 0f
     val top = view.rulerH
     val viewW = view.size.width.toFloat()
@@ -553,27 +568,113 @@ private fun MepDimmedSyncButtons(view: TimelineView) {
     if (viewW <= leftBound + 40f || viewH <= top + 20f) return
     val time = view.timeScale()
     val minSpanPx = with(density) { 54.dp.toPx() }
-    val wideLabelPx = with(density) { 118.dp.toPx() }
+    val mediumLabelPx = with(density) { 104.dp.toPx() }
+    val wideLabelPx = with(density) { 156.dp.toPx() }
     val centerY = top + (viewH - top) / 2f
 
-    // Map currently applied commit hashes in master scene containers
+    // Group currently applied flat (or legacy embedScene) layers by mepPartId
     val appliedByPart = remember(state.scene) {
-        buildMap<String, String> {
-            for (layer in state.scene.layers) {
-                if (layer.kind == "embedScene") {
-                    val pid = layer.node[app.absentmotion.mep.MEP_PART_ATTR]
-                    val hash = layer.node[app.absentmotion.mep.MEP_COMMIT_ATTR]
-                    if (!pid.isNullOrEmpty() && !hash.isNullOrEmpty()) put(pid, hash)
+        val counts = HashMap<String, Int>()
+        val hashes = HashMap<String, String>()
+        val hiddenAll = HashMap<String, Boolean>()
+        for (layer in state.scene.layers) {
+            val pid = layer.node[app.absentmotion.mep.MEP_PART_ATTR] ?: continue
+            counts[pid] = (counts[pid] ?: 0) + 1
+            val h = layer.node[app.absentmotion.mep.MEP_COMMIT_ATTR]
+            if (!h.isNullOrEmpty()) hashes[pid] = h
+            hiddenAll[pid] = (hiddenAll[pid] ?: true) && layer.hidden
+        }
+        Triple(counts, hashes, hiddenAll)
+    }
+    val layerCountByPart = appliedByPart.first
+    val appliedHashByPart = appliedByPart.second
+    val visualHiddenByPart = appliedByPart.third
+
+    // 1. Interactive Part Header Chips in the Timeruler (tap to Collapse/Expand layers + 👁 visual hide toggle)
+    val chipH = 19.dp
+    val chipHPx = with(density) { chipH.toPx() }
+    val chipTopPx = if (deskLayout) (top - chipHPx - 2f * density.density).coerceAtLeast(2f * density.density)
+    else (top - chipHPx - 4f * density.density).coerceAtLeast(16f * density.density)
+    for (part in mep.parts) {
+        val mergedCount = layerCountByPart[part.id] ?: 0
+        if (mergedCount <= 0) continue
+        val sx = time.x(part.startMs.toFloat())
+        val ex = time.x(part.endMs.toFloat())
+        if (ex < leftBound + 16f || sx > viewW - 16f) continue
+        val labelX = max(sx + 4f * density.density, leftBound + 6f * density.density)
+        val availPx = ex - labelX - 4f * density.density
+        if (availPx < 44f * density.density) continue
+        val isFocused = active?.id == part.id
+        val isCollapsed = part.id in collapsedSet
+        val isVisHidden = visualHiddenByPart[part.id] == true
+        val showEye = availPx >= 96f * density.density
+        val bg = if (isFocused) Am.Accent.copy(alpha = 0.92f) else Am.Field.copy(alpha = if (active == null) 0.90f else 0.78f)
+        val fg = if (isFocused) Am.OnAccent else Am.OnDark
+
+        key("mep-hdr-${part.id}") {
+            Row(
+                Modifier
+                    .offset { IntOffset(labelX.roundToInt(), chipTopPx.roundToInt()) }
+                    .height(chipH),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    Modifier
+                        .height(chipH)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(bg)
+                        .clickable {
+                            app.absentmotion.mep.MepSession.togglePartCollapsed(state.projectId, part.id)
+                        }
+                        .padding(horizontal = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        "${if (isCollapsed) "▸" else "▾"} ${part.label} ($mergedCount)",
+                        color = fg,
+                        fontSize = 9.5.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+                if (showEye) {
+                    Box(
+                        Modifier
+                            .height(chipH)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (isVisHidden) Color(0xCCEF4444) else Am.Field.copy(alpha = 0.82f))
+                            .clickable {
+                                val nextHidden = !isVisHidden
+                                state.edit { cur -> app.absentmotion.mep.MepRepo.setPartVisualHidden(cur, part.id, nextHidden) }
+                                android.widget.Toast.makeText(
+                                    context,
+                                    if (nextHidden) "${part.label} disembunyikan di preview" else "${part.label} ditampilkan di preview",
+                                    android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                            .padding(horizontal = 5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            if (isVisHidden) "🚫" else "👁",
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
     }
 
+    // 2. Centered On-Demand Sync Card on Dimmed Other-User Parts (with MB size + new layers + commit note)
     for (part in mep.parts) {
         if (!app.absentmotion.mep.MepSession.isPartDimmed(state.projectId, part.id)) continue
-        val pendingHash = unsyncedMap[part.id] ?: part.headCommit
+        val pendingInfo = unsyncedMap[part.id]
+        val pendingHash = pendingInfo?.commitHash ?: part.headCommit
         val isSyncing = part.id in syncingMap
-        val needsSync = isSyncing || (!pendingHash.isNullOrEmpty() && appliedByPart[part.id] != pendingHash)
+        val needsSync = isSyncing || (!pendingHash.isNullOrEmpty() && appliedHashByPart[part.id] != pendingHash)
         if (!needsSync) continue
 
         val sx = time.x(part.startMs.toFloat())
@@ -584,21 +685,49 @@ private fun MepDimmedSyncButtons(view: TimelineView) {
         if (visW < minSpanPx) continue
 
         val centerX = (visLeft + visRight) / 2f
-        val pillW = if (visW >= wideLabelPx) 108.dp else 72.dp
-        val pillH = 28.dp
-        val offsetX = (centerX - with(density) { pillW.toPx() } / 2f).roundToInt()
-        val offsetY = (centerY - with(density) { pillH.toPx() } / 2f).roundToInt()
+        val sizeStr = pendingInfo?.let { app.absentmotion.mep.MepRepo.formatByteSize(it.downloadBytes) }
+        val appliedCount = layerCountByPart[part.id] ?: 0
+        val layerMeta = pendingInfo?.let { info ->
+            val delta = if (appliedCount == 0) info.layerCount else (info.layerCount - appliedCount)
+            when {
+                info.layerCount <= 0 -> null
+                appliedCount == 0 -> "+${info.layerCount} layer"
+                delta > 0 -> "+$delta layer baru"
+                else -> "${info.layerCount} layer"
+            }
+        }
+        val commitNote = pendingInfo?.let { info ->
+            val who = info.authorName.take(12)
+            val msg = info.message.take(18)
+            when {
+                who.isNotEmpty() && msg.isNotEmpty() -> "$who: $msg"
+                msg.isNotEmpty() -> msg
+                who.isNotEmpty() -> who
+                else -> null
+            }
+        }
+
+        val isWide = visW >= wideLabelPx
+        val isMed = visW >= mediumLabelPx
+        val cardW = when {
+            isWide -> 152.dp
+            isMed -> 104.dp
+            else -> 68.dp
+        }
+        val cardH = if (isMed && !isSyncing) 44.dp else 30.dp
+        val offsetX = (centerX - with(density) { cardW.toPx() } / 2f).roundToInt()
+        val offsetY = (centerY - with(density) { cardH.toPx() } / 2f).roundToInt()
         val prog = syncingMap[part.id]
 
         key("mep-sync-${part.id}") {
-            Row(
+            Box(
                 Modifier
                     .offset { IntOffset(offsetX, offsetY) }
-                    .width(pillW)
-                    .height(pillH)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xE61E293B))
-                    .border(1.dp, Am.Accent.copy(alpha = 0.85f), RoundedCornerShape(999.dp))
+                    .width(cardW)
+                    .height(cardH)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xEB0F172A))
+                    .border(1.dp, Am.Accent.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
                     .clickable(enabled = !isSyncing) {
                         scope.launch {
                             val repo = app.absentmotion.mep.MepRepo(state.store)
@@ -641,29 +770,62 @@ private fun MepDimmedSyncButtons(view: TimelineView) {
                             }
                         }
                     }
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
+                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
             ) {
                 if (isSyncing) {
-                    androidx.compose.material3.CircularProgressIndicator(
-                        modifier = Modifier.size(11.dp),
-                        color = Am.Accent,
-                        strokeWidth = 1.6.dp,
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        "${((prog ?: 0f) * 100).toInt()}%",
-                        color = Color.White,
-                        fontSize = 10.sp,
-                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            modifier = Modifier.size(11.dp),
+                            color = Am.Accent,
+                            strokeWidth = 1.6.dp,
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            "Sync ${((prog ?: 0f) * 100).toInt()}%",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                } else if (isMed) {
+                    androidx.compose.foundation.layout.Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        val line1 = buildString {
+                            append(if (isWide) "↻ Sinkronkan" else "↻ Sync")
+                            if (sizeStr != null) append(" • ").append(sizeStr)
+                        }
+                        Text(
+                            line1,
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val line2 = buildString {
+                            if (layerMeta != null) append(layerMeta)
+                            if (isWide && commitNote != null) {
+                                if (isNotEmpty()) append(" • ")
+                                append(commitNote)
+                            }
+                        }.ifEmpty { part.assigneeName ?: "Update baru" }
+                        Text(
+                            line2,
+                            color = Color(0xFF94A3B8),
+                            fontSize = 8.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 } else {
                     Text(
-                        if (visW >= wideLabelPx) "↻ Sinkronkan" else "↻ Sync",
+                        "↻ Sync",
                         color = Color.White,
-                        fontSize = 10.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
                         maxLines = 1,
                     )
@@ -1180,7 +1342,11 @@ private class TimelineView(val state: EditorState, density: Density, private val
 
     val liftMoved: Boolean get() = liftArmed || moveArmed
 
-    private val layersState = derivedStateOf(referentialEqualityPolicy()) { state.scene.layers }
+    private val layersState = derivedStateOf {
+        val raw = state.scene.layers
+        if (state.inGroup || app.absentmotion.mep.MepSession.collapsedParts[state.projectId].isNullOrEmpty()) raw
+        else raw.filter { app.absentmotion.mep.MepSession.shouldShowLayerInTimeline(state.projectId, it) }
+    }
 
     val layers: List<Layer> get() = layersState.value
     val fps: Int get() = state.scene.fps.coerceAtLeast(1)
@@ -2091,9 +2257,10 @@ private class TimelineView(val state: EditorState, density: Density, private val
         if (layers.isEmpty()) return
         val index = layers.lastIndex - rowAt(y).coerceIn(0, layers.lastIndex)
         val id = dragId
+        val targetSceneIdx = state.scene.layers.indexOfFirst { it.id == layers[index].id }.takeIf { it >= 0 } ?: return
         val group = if (MultiSelect.active && id in MultiSelect.ids) MultiSelect.ids.toSet() else emptySet()
-        if (group.size > 1) { if (state.scene.reorderBlock(group, id, index).layers.map { it.id } != layers.map { it.id }) state.edit("reorder") { it.reorderBlock(group, id, index) } }
-        else if (layers[index].id != id) state.edit("reorder") { it.reorder(id, index) }
+        if (group.size > 1) { if (state.scene.reorderBlock(group, id, targetSceneIdx).layers.map { it.id } != state.scene.layers.map { it.id }) state.edit("reorder") { it.reorderBlock(group, id, targetSceneIdx) } }
+        else if (layers[index].id != id) state.edit("reorder") { it.reorder(id, targetSceneIdx) }
     }
 
     fun rowOf(id: Long): Int? = layers.indexOfFirst { it.id == id }.takeIf { it >= 0 }?.let { layers.lastIndex - it }
@@ -2188,7 +2355,9 @@ private class TimelineView(val state: EditorState, density: Density, private val
         val now = SystemClock.uptimeMillis()
         val before = layers.withIndex().associate { it.value.id to it.index }
         val group = moveGroupIds
-        state.edit(MOVE_EDIT) { if (group.isEmpty()) it.reorder(id, layers.lastIndex - to) else it.reorderBlock(group + id, id, layers.lastIndex - to) }
+        val targetLayerId = layers.getOrNull(layers.lastIndex - to)?.id ?: return
+        val targetSceneIdx = state.scene.layers.indexOfFirst { it.id == targetLayerId }.takeIf { it >= 0 } ?: return
+        state.edit(MOVE_EDIT) { if (group.isEmpty()) it.reorder(id, targetSceneIdx) else it.reorderBlock(group + id, id, targetSceneIdx) }
         for ((i, layer) in state.scene.layers.withIndex()) {
             val shift = (before[layer.id] ?: continue) - i
             if (shift == 0) continue
@@ -2709,7 +2878,14 @@ private fun DrawScope.drawMepPartsOverlay(
     }
 
     clipRect(left = leftBound, top = 0f, right = size.width, bottom = top) {
+        val partsWithMergedLayers = HashSet<String>()
+        for (l in view.state.scene.layers) {
+            val pid = l.node[app.absentmotion.mep.MEP_PART_ATTR]
+            if (!pid.isNullOrEmpty()) partsWithMergedLayers += pid
+        }
         for (part in mep.parts) {
+            // Interactive Compose chip (with collapse/expand + 👁) renders for published parts that have merged layers
+            if (mep.published && part.id in partsWithMergedLayers) continue
             val isFocused = active?.id == part.id
             val sx = time.x(part.startMs.toFloat())
             val ex = time.x(part.endMs.toFloat())

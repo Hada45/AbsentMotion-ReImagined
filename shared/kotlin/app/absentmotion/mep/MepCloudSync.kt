@@ -262,7 +262,9 @@ object MepCloudSync {
                     repo.recordRemoteCommit(latest.repoId, commit)
                 }
                 if (missing.isNotEmpty() || localCommit == null) {
-                    MepSession.markPartUnsynced(masterId, commit.partId, commit.hash)
+                    val info = repo.computePendingSyncInfo(latest.repoId, commit.partId, commitOverride = commit)
+                    if (info != null) MepSession.markPartUnsynced(masterId, info)
+                    else MepSession.markPartUnsynced(masterId, commit.partId, commit.hash)
                 }
                 continue
             }
@@ -780,9 +782,11 @@ object MepCloudSync {
                 val dimmedOther = MepSession.isPartDimmed(masterId, commit.partId) && project.part(commit.partId)?.assigneeId != localId
                 if (dimmedOther) {
                     // Do NOT auto-download or auto-apply commits on dimmed other-user parts!
-                    // Record metadata only & display centered "Sinkronkan" pill on that dimmed part in the timeline.
+                    // Record metadata only & display centered "Sinkronkan" card with MB + layer count on timeline.
                     repo.recordRemoteCommit(repoId, commit)
-                    MepSession.markPartUnsynced(masterId, commit.partId, commit.hash)
+                    val info = repo.computePendingSyncInfo(repoId, commit.partId, commitOverride = commit)
+                    if (info != null) MepSession.markPartUnsynced(masterId, info)
+                    else MepSession.markPartUnsynced(masterId, commit.partId, commit.hash)
                     return
                 }
                 if (!inFlightCommits.add(commit.hash)) return

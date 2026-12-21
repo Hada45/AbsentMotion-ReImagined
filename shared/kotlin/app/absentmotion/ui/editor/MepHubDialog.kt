@@ -53,7 +53,9 @@ import app.absentmotion.R
 import app.absentmotion.editor.EditorState
 import app.absentmotion.export.ExportResult
 import app.absentmotion.export.formatBytes
+import app.absentmotion.mep.MEP_PART_ATTR
 import app.absentmotion.mep.MepChatMessage
+import app.absentmotion.mep.MepCloudSync
 import app.absentmotion.mep.MepCommentPolicy
 import app.absentmotion.mep.MepCommit
 import app.absentmotion.mep.MepNotification
@@ -1021,6 +1023,108 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                 )
                             }
 
+                            // Batch "Sinkronkan Semua" card for pending dimmed parts
+                            val pendingDimmedMap = MepSession.unsyncedDimmedParts[state.projectId].orEmpty()
+                            val pendingDimmedList = currentProject.parts.mapNotNull { p ->
+                                pendingDimmedMap[p.id]
+                            }
+                            if (pendingDimmedList.isNotEmpty()) {
+                                val totalBytes = pendingDimmedList.sumOf { it.downloadBytes }
+                                val totalNewLayers = pendingDimmedList.sumOf { it.layerCount }
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(StatusClaimed.copy(alpha = 0.14f))
+                                        .border(1.dp, StatusClaimed.copy(alpha = 0.48f), RoundedCornerShape(9.dp))
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            "${pendingDimmedList.size} Part Belum Disinkronkan • ${MepRepo.formatByteSize(totalBytes)}",
+                                            color = Am.OnDark,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Text(
+                                            "$totalNewLayers layer tersedia dari editor lain",
+                                            color = Am.Caption,
+                                            fontSize = 10.sp,
+                                        )
+                                    }
+                                    SmallPill(if (busy) "Sync…" else "Sinkronkan Semua", accent = true, enabled = !busy) {
+                                        scope.launch {
+                                            busy = true
+                                            try {
+                                                if (state.inGroup) state.leaveGroups()
+                                                val mediaDir = state.store.mediaDir(state.projectId)
+                                                val fontsDir = File(context.filesDir, "fonts")
+                                                val syncedIds = LinkedHashSet<String>()
+                                                for (info in pendingDimmedList) {
+                                                    val res = MepCloudSync.syncPartOnDemand(repo, currentProject, info.partId)
+                                                    if (res.isSuccess) {
+                                                        withContext(Dispatchers.IO) {
+                                                            repo.materializeCommitBlobs(currentProject.repoId, mediaDir, onlyApproved = false, partIds = setOf(info.partId), fontsDir = fontsDir)
+                                                        }
+                                                        syncedIds += info.partId
+                                                    }
+                                                }
+                                                if (syncedIds.isNotEmpty() && !state.inGroup) {
+                                                    state.edit { curScene ->
+                                                        repo.autoMergeIntoMaster(
+                                                            repoId = currentProject.repoId,
+                                                            masterScene = curScene,
+                                                            targetMediaDir = mediaDir,
+                                                            onlyApproved = false,
+                                                            fontsDir = fontsDir,
+                                                            partIds = syncedIds,
+                                                        ).updatedScene
+                                                    }
+                                                    syncedIds.forEach { MepSession.clearPartUnsynced(state.projectId, it) }
+                                                    Toast.makeText(context, "${syncedIds.size} part berhasil disinkronkan", Toast.LENGTH_SHORT).show()
+                                                }
+                                            } catch (t: Throwable) {
+                                                Toast.makeText(context, t.message ?: "Gagal sinkronkan", Toast.LENGTH_LONG).show()
+                                            } finally {
+                                                busy = false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Timeline layer collapse/expand & transition-edge quick bar
+                            val collapsedSet = MepSession.collapsedParts[state.projectId].orEmpty()
+                            val hasMergedAny = state.project.layers.any { it.node[MEP_PART_ATTR] != null }
+                            if (hasMergedAny) {
+                                val edgeOn = MepSession.isTransitionEdgeOnCollapse(state.projectId)
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Am.PanelInset)
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text("Timeline:", color = Am.Caption, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                                    SmallPill(
+                                        if (collapsedSet.isNotEmpty()) "Buka Semua" else "Lipat Part Lain",
+                                        accent = collapsedSet.isNotEmpty(),
+                                    ) {
+                                        MepSession.collapseOtherParts(state.projectId, collapsedSet.isEmpty())
+                                    }
+                                    SmallPill(
+                                        if (edgeOn) "Transisi ±0.5s ✓" else "Transisi ±0.5s",
+                                        accent = edgeOn,
+                                    ) {
+                                        MepSession.toggleTransitionEdgeOnCollapse(state.projectId)
+                                    }
+                                }
+                            }
+
                             // Pending Host Approval Requests
                             if (isLocalHost && pendingReqs.isNotEmpty()) {
                                 Column(
@@ -1103,6 +1207,9 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                 val isMine = part.assigneeId == identity.editorId
                                 val commentCount = currentProject.notes.count { it.partId == part.id && !it.resolved }
                                 val hasPendingForPart = pendingReqs.any { it.requesterId == identity.editorId && (it.targetPartId == part.id || it.fromPartId == part.id) }
+                                val mergedLayerCount = state.project.layers.count { it.node[MEP_PART_ATTR] == part.id }
+                                val isCollapsed = MepSession.isPartCollapsed(state.projectId, part.id)
+                                val isVisHidden = mergedLayerCount > 0 && MepRepo.isPartVisuallyHidden(state.project, part.id)
                                 SimplePartRow(
                                     part = part,
                                     isFocused = isFocused,
@@ -1111,7 +1218,18 @@ internal fun MepHubDialog(state: EditorState, onDismiss: () -> Unit) {
                                     guestHasPart = !isLocalHost && myOwnedPart != null,
                                     hasPendingRequest = hasPendingForPart,
                                     commentCount = commentCount,
+                                    mergedLayerCount = mergedLayerCount,
+                                    isCollapsed = isCollapsed,
+                                    isVisualHidden = isVisHidden,
                                     enabled = !busy,
+                                    onToggleCollapse = {
+                                        MepSession.togglePartCollapsed(state.projectId, part.id)
+                                    },
+                                    onToggleVisualHidden = {
+                                        val nextHidden = !isVisHidden
+                                        state.edit { cur -> MepRepo.setPartVisualHidden(cur, part.id, nextHidden) }
+                                        Toast.makeText(context, if (nextHidden) "${part.label} disembunyikan di preview" else "${part.label} ditampilkan di preview", Toast.LENGTH_SHORT).show()
+                                    },
                                     onPrimaryAction = {
                                         if (state.inGroup) state.leaveGroups()
                                         when {
@@ -1561,7 +1679,12 @@ private fun SimplePartRow(
     guestHasPart: Boolean,
     hasPendingRequest: Boolean,
     commentCount: Int,
+    mergedLayerCount: Int,
+    isCollapsed: Boolean,
+    isVisualHidden: Boolean,
     enabled: Boolean,
+    onToggleCollapse: () -> Unit,
+    onToggleVisualHidden: () -> Unit,
     onPrimaryAction: () -> Unit,
     onComments: () -> Unit,
     onHostClaimSelf: () -> Unit,
@@ -1687,6 +1810,16 @@ private fun SimplePartRow(
                 containerColor = Am.Button,
             ) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.mep_hub_comments) + if (commentCount > 0) " ($commentCount)" else "", color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onComments() })
+                if (mergedLayerCount > 0) {
+                    DropdownMenuItem(
+                        text = { Text(if (isCollapsed) "▸ Buka Layer di Timeline ($mergedLayerCount)" else "▾ Lipat Layer di Timeline ($mergedLayerCount)", color = Am.OnDark, fontSize = 13.sp) },
+                        onClick = { menuOpen = false; onToggleCollapse() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (isVisualHidden) "👁 Tampilkan Visual di Preview" else "🚫 Sembunyikan Visual (Hemat RAM)", color = Am.OnDark, fontSize = 13.sp) },
+                        onClick = { menuOpen = false; onToggleVisualHidden() },
+                    )
+                }
                 if (isHost || isMine) {
                     val policyLabel = if (part.commentPolicy == MepCommentPolicy.HostOnly) "Izin Komentar: Hanya Host → Semua" else "Izin Komentar: Semua → Hanya Host"
                     DropdownMenuItem(text = { Text(policyLabel, color = Am.OnDark, fontSize = 13.sp) }, onClick = { menuOpen = false; onToggleCommentPolicy() })
