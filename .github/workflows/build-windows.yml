@@ -29,21 +29,28 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install ninja, nasm, and verify LLVM + VS Build Tools
+      - name: Install ninja, nasm, LLVM 23.1.7, and verify VS Build Tools
         shell: pwsh
         run: |
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) { choco install nasm -y --no-progress }
           "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) {
-            choco install llvm -y --no-progress
+          $ver = if (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe") { (& "C:\Program Files\LLVM\bin\clang-cl.exe" --version | Select-Object -First 1) } else { "" }
+          Write-Host "Pre-installed clang-cl: $ver"
+          if ($ver -notmatch 'version (2[2-9]|[3-9][0-9])\.') {
+            Write-Host "Installing LLVM 23.1.7 (required by VS 18 / MSVC 14.52 STL)..."
+            curl.exe -fsSL -o C:\llvm.msi "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-win64.msi"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $p = Start-Process msiexec.exe -ArgumentList '/i','C:\llvm.msi','/qn','/norestart' -Wait -PassThru
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "LLVM MSI install failed with exit code $($p.ExitCode)" }
+            Remove-Item C:\llvm.msi -Force -ErrorAction SilentlyContinue
           }
+          & "C:\Program Files\LLVM\bin\clang-cl.exe" --version
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw "Visual Studio Build Tools not found" }
           Write-Host "VS: $vs"
-          Write-Host "clang-cl: $(Test-Path 'C:\Program Files\LLVM\bin\clang-cl.exe')"
           nasm -v
           ninja --version
 
