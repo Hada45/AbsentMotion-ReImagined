@@ -168,12 +168,13 @@ internal class Form(saved: NewProjectChoice, val titles: List<String>, val names
     val collab: Boolean get() = mode == SheetMode.Collab
     var collabJoin by mutableStateOf(false)
     var editorName by mutableStateOf("Host")
+    var hostMaxPartsPerEditor by mutableIntStateOf(2)
     var joinRoomCode by mutableStateOf("")
     var joinCheckedPreview by mutableStateOf<app.absentmotion.mep.RemoteRoomPreview?>(null)
     val joinCheckedRoom: app.absentmotion.mep.MepProject? get() = joinCheckedPreview?.project
     var joinSearching by mutableStateOf(false)
     var joinError by mutableStateOf<String?>(null)
-    var joinSelectedPartId by mutableStateOf<String?>(null)
+    var joinSelectedPartIds by mutableStateOf<Set<String>>(emptySet())
     var name by mutableStateOf(names.of(initialElement, titles))
     var aspect by mutableStateOf(saved.aspect)
     var resolution by mutableIntStateOf(saved.resolution)
@@ -351,9 +352,10 @@ fun NewProjectSheet(
                 res.onSuccess { preview ->
                     form.joinCheckedPreview = preview
                     form.joinError = null
-                    form.joinSelectedPartId = preview.project.parts
+                    val firstOpen = preview.project.parts
                         .firstOrNull { it.status == app.absentmotion.mep.MepPartStatus.Open }?.id
                         ?: preview.project.parts.firstOrNull()?.id
+                    form.joinSelectedPartIds = if (firstOpen != null) setOf(firstOpen) else emptySet()
                 }.onFailure { err ->
                     form.joinError = err.message ?: context.getString(R.string.mep_hub_room_not_found)
                 }
@@ -369,8 +371,10 @@ fun NewProjectSheet(
                         store.create(form.scene())
                     } else if (form.collabJoin) {
                         val preview = form.joinCheckedPreview ?: error("Room not selected")
-                        val partId = form.joinSelectedPartId ?: preview.project.parts.firstOrNull()?.id ?: error("No part available")
-                        app.absentmotion.mep.MepP2pSync.joinRemoteRoom(repo, store, preview, partId, form.editorName)
+                        val chosenIds = preview.project.parts.filter { it.id in form.joinSelectedPartIds }.map { it.id }
+                            .ifEmpty { listOfNotNull(preview.project.parts.firstOrNull { it.assigneeId == null }?.id ?: preview.project.parts.firstOrNull()?.id) }
+                        if (chosenIds.isEmpty()) error("No part available")
+                        app.absentmotion.mep.MepP2pSync.joinRemoteRoom(repo, store, preview, chosenIds, form.editorName)
                     } else {
                         val idInfo = repo.setDisplayName(form.editorName)
                         val scene = form.scene()
@@ -381,6 +385,7 @@ fun NewProjectSheet(
                             hostName = idInfo.displayName,
                             partRanges = emptyList(),
                             published = false,
+                            maxPartsPerEditor = form.hostMaxPartsPerEditor,
                         )
                         app.absentmotion.mep.MepSession.focusPart(projectId, null)
                         projectId
@@ -440,9 +445,12 @@ private fun SheetBody(form: Form, settings: AppSettings, repo: app.absentmotion.
             form.collab && form.collabJoin && form.joinSearching -> "CONNECTING P2P…"
             form.collab && form.collabJoin && form.joinCheckedRoom == null -> stringResource(R.string.mep_hub_find_room)
             form.collab && form.collabJoin -> {
-                val chosen = form.joinCheckedRoom?.parts?.firstOrNull { it.id == form.joinSelectedPartId }
-                if (chosen != null) "${stringResource(R.string.newproject_join_mep_room)} • ${chosen.label}"
-                else stringResource(R.string.newproject_join_mep_room)
+                val chosen = form.joinCheckedRoom?.parts?.filter { it.id in form.joinSelectedPartIds }.orEmpty()
+                when {
+                    chosen.size == 1 -> "${stringResource(R.string.newproject_join_mep_room)} • ${chosen.first().label}"
+                    chosen.size > 1 -> "${stringResource(R.string.newproject_join_mep_room)} • ${chosen.size} Parts"
+                    else -> stringResource(R.string.newproject_join_mep_room)
+                }
             }
             form.collab -> stringResource(R.string.newproject_create_mep_room)
             form.element -> stringResource(R.string.newproject_create_asset)
@@ -486,6 +494,32 @@ private fun ColumnScope.ProjectFields(form: Form, settings: AppSettings, repo: a
             FormRow(stringResource(R.string.newproject_frame_rate)) { FrameRateField(form) }
             Spacer(Modifier.height(12.dp))
             FormRow(stringResource(R.string.newproject_background)) { BackgroundField(form) }
+            Spacer(Modifier.height(12.dp))
+            Column(Modifier.padding(horizontal = 32.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Maks. Part per Editor", color = DimText, fontSize = 12.sp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(1 to "1 Part", 2 to "2 Part", 3 to "3 Part", 0 to "Bebas").forEach { (limit, lbl) ->
+                        val active = form.hostMaxPartsPerEditor == limit
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) Am.Accent else Am.Card)
+                                .clickable { form.hostMaxPartsPerEditor = limit },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                lbl,
+                                color = if (active) Am.OnAccent else Ink,
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(12.dp))
             Box(
                 Modifier.padding(horizontal = 32.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Am.Card).padding(10.dp),
@@ -689,7 +723,7 @@ private fun CollabJoinFields(form: Form) {
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clickable {
                             form.joinCheckedPreview = null
-                            form.joinSelectedPartId = null
+                            form.joinSelectedPartIds = emptySet()
                         },
                     )
                     Text(
@@ -719,7 +753,7 @@ private fun CollabJoinFields(form: Form) {
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 room.parts.forEach { part ->
-                                    val selected = form.joinSelectedPartId == part.id
+                                    val selected = part.id in form.joinSelectedPartIds
                                     val open = part.status == app.absentmotion.mep.MepPartStatus.Open
                                     val segColor = when {
                                         selected -> Am.Accent
@@ -731,19 +765,44 @@ private fun CollabJoinFields(form: Form) {
                                             .weight(part.durationMs.coerceAtLeast(500).toFloat())
                                             .fillMaxHeight()
                                             .background(segColor)
-                                            .clickable { form.joinSelectedPartId = part.id },
+                                            .clickable(enabled = open) {
+                                                val maxAllowed = room.maxPartsPerEditor
+                                                form.joinSelectedPartIds = if (selected) {
+                                                    form.joinSelectedPartIds - part.id
+                                                } else if (maxAllowed == 1) {
+                                                    setOf(part.id)
+                                                } else if (maxAllowed > 0 && form.joinSelectedPartIds.size >= maxAllowed) {
+                                                    form.joinError = "Maksimal $maxAllowed part per editor di room ini."
+                                                    form.joinSelectedPartIds
+                                                } else {
+                                                    form.joinError = null
+                                                    form.joinSelectedPartIds + part.id
+                                                }
+                                            },
                                     )
                                 }
                             }
                         }
                     }
                 }
-                Text(stringResource(R.string.mep_hub_available_parts) + " (${room.parts.size})", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.mep_hub_available_parts) + " (${room.parts.size})", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (room.maxPartsPerEditor == 0) "Pilih 1+ part (${form.joinSelectedPartIds.size})"
+                        else "Pilih maks. ${room.maxPartsPerEditor} (${form.joinSelectedPartIds.size}/${room.maxPartsPerEditor})",
+                        color = Am.Accent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                form.joinError?.let { err ->
+                    Text(err, color = Color(0xFFFCA5A5), fontSize = 11.sp)
+                }
                 if (room.parts.isEmpty()) {
                     Text("Host hasn't cut any parts yet.", color = DimText, fontSize = 12.sp)
                 } else {
                     room.parts.forEach { part ->
-                        val selected = form.joinSelectedPartId == part.id
+                        val selected = part.id in form.joinSelectedPartIds
                         val open = part.status == app.absentmotion.mep.MepPartStatus.Open
                         Row(
                             Modifier
@@ -751,13 +810,28 @@ private fun CollabJoinFields(form: Form) {
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (selected) Am.Accent.copy(alpha = 0.16f) else Am.Card)
                                 .border(1.dp, if (selected) Am.Accent else Color.Transparent, RoundedCornerShape(10.dp))
-                                .clickable { form.joinSelectedPartId = part.id }
+                                .clickable(enabled = open) {
+                                    val maxAllowed = room.maxPartsPerEditor
+                                    form.joinSelectedPartIds = if (selected) {
+                                        form.joinError = null
+                                        form.joinSelectedPartIds - part.id
+                                    } else if (maxAllowed == 1) {
+                                        form.joinError = null
+                                        setOf(part.id)
+                                    } else if (maxAllowed > 0 && form.joinSelectedPartIds.size >= maxAllowed) {
+                                        form.joinError = "Maksimal $maxAllowed part per editor di room ini."
+                                        form.joinSelectedPartIds
+                                    } else {
+                                        form.joinError = null
+                                        form.joinSelectedPartIds + part.id
+                                    }
+                                }
                                 .padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(part.label, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(part.label, color = if (open || selected) Ink else DimText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                 Text(
                                     "${app.absentmotion.mep.MepRepo.formatTimeRange(part.startMs, part.endMs)} (${(part.durationMs / 1000).coerceAtLeast(1)}s)",
                                     color = DimText,
@@ -765,8 +839,16 @@ private fun CollabJoinFields(form: Form) {
                                 )
                             }
                             Text(
-                                if (open) "Open" else (part.assigneeName ?: part.status.name),
-                                color = if (open) Color(0xFF22C55E) else DimText,
+                                when {
+                                    selected -> "✓ Dipilih"
+                                    open -> "Open"
+                                    else -> part.assigneeName ?: part.status.name
+                                },
+                                color = when {
+                                    selected -> Am.Accent
+                                    open -> Color(0xFF22C55E)
+                                    else -> DimText
+                                },
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )

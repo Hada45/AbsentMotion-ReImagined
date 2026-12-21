@@ -180,6 +180,14 @@ object MepP2pSync : MepTransport {
         preview: RemoteRoomPreview,
         partId: String,
         editorName: String,
+    ): String = joinRemoteRoom(repo, store, preview, listOf(partId), editorName)
+
+    suspend fun joinRemoteRoom(
+        repo: MepRepo,
+        store: ProjectStore,
+        preview: RemoteRoomPreview,
+        partIds: List<String>,
+        editorName: String,
     ): String = withContext(Dispatchers.IO) {
         val idInfo = repo.setDisplayName(editorName)
         val existing = repo.load(preview.project.repoId)
@@ -250,20 +258,25 @@ object MepP2pSync : MepTransport {
             roomTicket = preview.roomTicket,
             hostAddrJson = preview.hostAddrJson,
         )
-        val claimed = repo.claimPart(saved.repoId, partId, idInfo.editorId, idInfo.displayName)
-        MepSession.focusPart(masterProjectId, partId)
+        val cleanPartIds = partIds.distinct().filter { it.isNotEmpty() }
+            .ifEmpty { listOfNotNull(saved.parts.firstOrNull { it.assigneeId == null }?.id ?: saved.parts.firstOrNull()?.id) }
+        val claimed = repo.claimParts(saved.repoId, cleanPartIds, idInfo.editorId, idInfo.displayName, isInitialJoin = true)
+        val primaryPartId = cleanPartIds.first()
+        MepSession.focusPart(masterProjectId, primaryPartId)
         activeRepos[claimed.repoId] = repo
 
-        // 1. Primary: Cloudflare sync (claims part, downloads existing commits, opens WebSocket)
-        MepCloudSync.sendPartClaim(repo, claimed, partId, idInfo.editorId, idInfo.displayName)
+        // 1. Primary: Cloudflare sync (claims 1 or more parts, downloads existing commits, opens WebSocket)
+        MepCloudSync.sendPartsClaim(repo, claimed, cleanPartIds, idInfo.editorId, idInfo.displayName, isInitialJoin = true)
         MepCloudSync.resumeRoomAsync(repo, claimed)
 
         // 2. Best-effort P2P
         if (ensureStarted(repo)) {
             MepP2pNative.nativeRegisterLocalRepo(claimed.repoId, repo.repoFolder(claimed.repoId).absolutePath, claimed.roomSecret)
             trackActiveRoom(repo, claimed)
-            broadcastPartClaim(claimed, partId, idInfo.editorId, idInfo.displayName)
-            broadcastPresenceNow(claimed, idInfo, partId)
+            cleanPartIds.forEach { pid ->
+                broadcastPartClaim(claimed, pid, idInfo.editorId, idInfo.displayName)
+            }
+            broadcastPresenceNow(claimed, idInfo, primaryPartId)
         }
         masterProjectId
     }
@@ -344,8 +357,8 @@ object MepP2pSync : MepTransport {
         }
     }
 
-    fun broadcastPartClaim(project: MepProject, partId: String, editorId: String, editorName: String) {
-        MepCloudSync.sendPartClaim(activeRepos[project.repoId], project, partId, editorId, editorName)
+    fun broadcastPartClaim(project: MepProject, partId: String, editorId: String, editorName: String, forceByHost: Boolean = false) {
+        MepCloudSync.sendPartClaim(activeRepos[project.repoId], project, partId, editorId, editorName, forceByHost = forceByHost)
         scope.launch {
             broadcastEnvelope(
                 project,
@@ -508,6 +521,12 @@ object MepP2pSync : MepTransport {
                 if (commit.authorId == localId) return
                 val senderAddr = payload.optString("senderAddrJson", "").ifEmpty { peerAddrs[fromNode].orEmpty() }
                 val project = repo.load(repoId) ?: return
+                val dimmedOther = MepSession.isPartDimmed(project.masterProjectId, commit.partId) && project.part(commit.partId)?.assigneeId != localId
+                if (dimmedOther) {
+                    repo.recordRemoteCommit(repoId, commit)
+                    MepSession.markPartUnsynced(project.masterProjectId, commit.partId, commit.hash)
+                    return
+                }
                 scope.launch {
                     val store = repo.blobStore(repoId)
                     val blobsDir = File(repo.repoFolder(repoId), "blobs").apply { mkdirs() }

@@ -85,7 +85,7 @@ internal fun DeskNewProject(
         form.joinSearching = true
         form.joinError = null
         form.joinCheckedPreview = null
-        form.joinSelectedPartId = null
+        form.joinSelectedPartIds = emptySet()
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 app.absentmotion.mep.MepP2pSync.lookupRemoteRoom(mepRepo, code)
@@ -94,9 +94,10 @@ internal fun DeskNewProject(
             res.onSuccess { preview ->
                 form.joinCheckedPreview = preview
                 form.joinError = null
-                form.joinSelectedPartId = preview.project.parts
+                val firstOpen = preview.project.parts
                     .firstOrNull { it.status == app.absentmotion.mep.MepPartStatus.Open }?.id
                     ?: preview.project.parts.firstOrNull()?.id
+                form.joinSelectedPartIds = if (firstOpen != null) setOf(firstOpen) else emptySet()
             }.onFailure { err ->
                 form.joinError = err.message ?: context.getString(R.string.mep_hub_room_not_found)
             }
@@ -118,8 +119,10 @@ internal fun DeskNewProject(
                         store.create(form.scene())
                     } else if (form.collabJoin) {
                         val preview = form.joinCheckedPreview ?: error("Room not selected")
-                        val partId = form.joinSelectedPartId ?: preview.project.parts.firstOrNull()?.id ?: error("No part available")
-                        app.absentmotion.mep.MepP2pSync.joinRemoteRoom(mepRepo, store, preview, partId, form.editorName)
+                        val chosenIds = preview.project.parts.filter { it.id in form.joinSelectedPartIds }.map { it.id }
+                            .ifEmpty { listOfNotNull(preview.project.parts.firstOrNull { it.assigneeId == null }?.id ?: preview.project.parts.firstOrNull()?.id) }
+                        if (chosenIds.isEmpty()) error("No part available")
+                        app.absentmotion.mep.MepP2pSync.joinRemoteRoom(mepRepo, store, preview, chosenIds, form.editorName)
                     } else {
                         val idInfo = mepRepo.setDisplayName(form.editorName)
                         val scene = form.scene()
@@ -130,6 +133,7 @@ internal fun DeskNewProject(
                             hostName = idInfo.displayName,
                             partRanges = emptyList(),
                             published = false,
+                            maxPartsPerEditor = form.hostMaxPartsPerEditor,
                         )
                         app.absentmotion.mep.MepSession.focusPart(projectId, null)
                         projectId
@@ -188,7 +192,7 @@ internal fun DeskNewProject(
                                         form.joinRoomCode = clip
                                         form.joinCheckedPreview = null
                                         form.joinError = null
-                                        form.joinSelectedPartId = null
+                                        form.joinSelectedPartIds = emptySet()
                                     }
                                 }, minWidth = 64.dp, height = 28.dp)
                                 DeskButton(
@@ -207,7 +211,7 @@ internal fun DeskNewProject(
                                 form.joinRoomCode = it
                                 form.joinCheckedPreview = null
                                 form.joinError = null
-                                form.joinSelectedPartId = null
+                                form.joinSelectedPartIds = emptySet()
                             },
                             singleLine = true,
                             textStyle = TextStyle(color = Am.Navy, fontSize = 13.sp, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace).withUiFont(),
@@ -233,26 +237,81 @@ internal fun DeskNewProject(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text("${found.title} • ${found.spec.width}×${found.spec.height} ${found.spec.fps}fps", color = Am.Navy, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            Text(stringResource(R.string.mep_hub_available_parts), color = Am.HomeMid, fontSize = 12.sp)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(stringResource(R.string.mep_hub_available_parts), color = Am.HomeMid, fontSize = 12.sp)
+                                Text(
+                                    if (found.maxPartsPerEditor == 0) "Pilih 1+ part (${form.joinSelectedPartIds.size})"
+                                    else "Maks. ${found.maxPartsPerEditor} (${form.joinSelectedPartIds.size}/${found.maxPartsPerEditor})",
+                                    color = Am.Accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                             found.parts.forEach { part ->
-                                val selected = form.joinSelectedPartId == part.id
+                                val selected = part.id in form.joinSelectedPartIds
+                                val open = part.status == app.absentmotion.mep.MepPartStatus.Open
                                 Row(
                                     Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
                                         .background(if (selected) Am.Accent.copy(alpha = 0.16f) else Am.HomePanel)
                                         .border(1.dp, if (selected) Am.Accent else Am.HomeLine, RoundedCornerShape(8.dp))
-                                        .clickable { form.joinSelectedPartId = part.id }
+                                        .clickable(enabled = open) {
+                                            val maxAllowed = found.maxPartsPerEditor
+                                            form.joinSelectedPartIds = if (selected) {
+                                                form.joinError = null
+                                                form.joinSelectedPartIds - part.id
+                                            } else if (maxAllowed == 1) {
+                                                form.joinError = null
+                                                setOf(part.id)
+                                            } else if (maxAllowed > 0 && form.joinSelectedPartIds.size >= maxAllowed) {
+                                                form.joinError = "Maksimal $maxAllowed part per editor di room ini."
+                                                form.joinSelectedPartIds
+                                            } else {
+                                                form.joinError = null
+                                                form.joinSelectedPartIds + part.id
+                                            }
+                                        }
                                         .padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
-                                    Text("${part.label} (${part.startMs / 1000.0}s – ${part.endMs / 1000.0}s)", color = Am.Navy, fontSize = 12.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-                                    Text(part.assigneeName ?: part.status.name, color = if (part.status == app.absentmotion.mep.MepPartStatus.Open) Color(0xFF16A34A) else Am.HomeMid, fontSize = 11.sp)
+                                    Text("${part.label} (${part.startMs / 1000.0}s – ${part.endMs / 1000.0}s)", color = if (open || selected) Am.Navy else Am.HomeMid, fontSize = 12.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                                    Text(
+                                        when {
+                                            selected -> "✓ Dipilih"
+                                            open -> "Open"
+                                            else -> part.assigneeName ?: part.status.name
+                                        },
+                                        color = when {
+                                            selected -> Am.Accent
+                                            open -> Color(0xFF16A34A)
+                                            else -> Am.HomeMid
+                                        },
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
                                 }
                             }
                         }
                     }
                 } else {
                     NameRow(form)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Maks. Part per Editor", color = Am.HomeMid, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(1 to "1 Part", 2 to "2 Part", 3 to "3 Part", 0 to "Bebas").forEach { (limit, lbl) ->
+                                val active = form.hostMaxPartsPerEditor == limit
+                                Box(
+                                    Modifier.weight(1f).height(30.dp).clip(RoundedCornerShape(7.dp))
+                                        .background(if (active) Am.Accent else Am.HomeBg)
+                                        .border(1.dp, if (active) Am.Accent else Am.HomeLine, RoundedCornerShape(7.dp))
+                                        .clickable { form.hostMaxPartsPerEditor = limit },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(lbl, color = if (active) Am.OnAccent else Am.Navy, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(stringResource(R.string.mep_hub_display_name), color = Am.HomeMid, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                         BasicTextField(

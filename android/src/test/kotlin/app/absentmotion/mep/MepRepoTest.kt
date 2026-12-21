@@ -525,4 +525,116 @@ class MepRepoTest {
         val withDeadline = repo.setPartDeadline(proj.repoId, "part-04", dl)
         assertEquals(dl, withDeadline.part("part-04")?.deadlineAt)
     }
+
+    @Test
+    fun multiPartJoinHostAssignSwapDropOutAndExportSlice() {
+        val repo = MepRepo(temp.newFolder("mep-multi"))
+        val audioUri = "file:///tmp/master_song.mp3"
+        val baseScene = Scene.create("AMV MEP", 1920, 1080, 60, 0)
+            .withMedia(MediaDeclaration(XmlNode("media", mapOf("uri" to audioUri))))
+            .add(
+                Layer(
+                    XmlNode(
+                        "audio",
+                        linkedMapOf(
+                            "id" to "1",
+                            "label" to "Master Song",
+                            "startTime" to "0",
+                            "endTime" to "24000",
+                            "src" to audioUri,
+                        ),
+                    ),
+                ),
+            )
+            .add(
+                Layer(
+                    XmlNode(
+                        "shape",
+                        linkedMapOf(
+                            "id" to "2",
+                            "label" to "Part1Clip",
+                            "startTime" to "0",
+                            "endTime" to "6000",
+                        ),
+                    ),
+                ),
+            )
+            .add(
+                Layer(
+                    XmlNode(
+                        "shape",
+                        linkedMapOf(
+                            "id" to "3",
+                            "label" to "Part2Clip",
+                            "startTime" to "6000",
+                            "endTime" to "12000",
+                        ),
+                    ),
+                ),
+            )
+        val proj = repo.createFromProject(
+            masterProjectId = "master-multi",
+            scene = baseScene,
+            hostName = "Host",
+            partRanges = listOf(0 to 6_000, 6_000 to 12_000, 12_000 to 18_000, 18_000 to 24_000),
+            maxPartsPerEditor = 2,
+        )
+
+        // Guest picks 2 parts on initial join (allowed since maxPartsPerEditor == 2)
+        val joined = repo.claimParts(proj.repoId, listOf("part-02", "part-04"), "ed-alya", "Alya", isInitialJoin = true)
+        assertEquals(listOf("part-02", "part-04"), joined.partsForEditor("ed-alya").map { it.id })
+
+        // Guest trying to claim 3 parts on join is rejected by maxPartsPerEditor == 2
+        var quotaBlocked = false
+        try {
+            repo.claimParts(proj.repoId, listOf("part-01", "part-02", "part-03"), "ed-bima", "Bima", isInitialJoin = true)
+        } catch (_: IllegalStateException) {
+            quotaBlocked = true
+        }
+        assertTrue("Quota maxPartsPerEditor=2 must block 3-part claim", quotaBlocked)
+
+        // Host can claim a part directly
+        val hostClaimed = repo.claimPart(proj.repoId, "part-01", proj.hostId, "Host", forceByHost = true)
+        assertEquals(proj.hostId, hostClaimed.part("part-01")?.assigneeId)
+
+        // Another guest claims Part 3
+        repo.claimPart(proj.repoId, "part-03", "ed-bima", "Bima", isInitialJoin = true)
+
+        // Host directly swaps Alya (Part 2) and Bima (Part 3) without any user request
+        val swapped = repo.assignPartByHost(
+            repoId = proj.repoId,
+            partId = "part-03",
+            editorId = "ed-alya",
+            editorName = "Alya",
+            moveFromPartId = "part-02",
+            swapWithExisting = true,
+        )
+        assertEquals("ed-alya", swapped.part("part-03")?.assigneeId)
+        assertEquals("ed-bima", swapped.part("part-02")?.assigneeId)
+
+        // Guest requests AddPart (Part 1) -> Host approves -> keeps existing parts AND adds Part 1
+        val (_, addReq) = repo.submitPartRequest(
+            repoId = proj.repoId,
+            type = MepRequestType.AddPart,
+            requesterId = "ed-bima",
+            requesterName = "Bima",
+            fromPartId = "part-02",
+            targetPartId = "part-01",
+        )
+        val afterAdd = repo.resolvePartRequest(proj.repoId, addReq.id, approve = true)
+        assertEquals(listOf("part-01", "part-02"), afterAdd.partsForEditor("ed-bima").map { it.id })
+
+        // Export slice for Part 2 (6000..12000ms): 0-based 6000ms scene, Master Audio inTime=6000, only Part2Clip included
+        val sliced = MepRepo.sliceSceneForExport(baseScene, 6_000, 12_000, "AMV MEP - Part 2")
+        assertEquals(6_000, sliced.totalTime)
+        assertEquals("AMV MEP - Part 2", sliced.title)
+        val audio = sliced.layers.firstOrNull { it.kind == "audio" }
+        assertNotNull(audio)
+        assertEquals(0, audio!!.startTime)
+        assertEquals(6_000, audio.endTime)
+        assertEquals("6000", audio.node["inTime"])
+        assertEquals(listOf("Part2Clip"), sliced.layers.filter { it.kind != "audio" }.map { it.label })
+        assertEquals(0, sliced.layers.first { it.label == "Part2Clip" }.startTime)
+        assertEquals(6_000, sliced.layers.first { it.label == "Part2Clip" }.endTime)
+    }
 }

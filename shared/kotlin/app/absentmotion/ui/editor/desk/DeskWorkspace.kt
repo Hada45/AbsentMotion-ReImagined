@@ -331,7 +331,52 @@ internal fun RowScope.DeskTopBar(state: EditorState, onExit: () -> Unit, menu: @
         val online = mepPeers.count { it.activity != app.absentmotion.mep.MepPeerActivity.Offline }.coerceAtLeast(1)
         val unread = mepNotifs.count { it.unread }
         val activePart = app.absentmotion.mep.MepSession.activePart(state.projectId)
+        val ownedParts = app.absentmotion.mep.MepSession.ownedParts(state.projectId)
         val partLoopOn = app.absentmotion.mep.MepSession.isLoopingPart(state.projectId)
+        if (ownedParts.size >= 2) {
+            Row(
+                Modifier.padding(end = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Am.Field)
+                        .clickable {
+                            val next = app.absentmotion.mep.MepSession.cycleOwnedPart(state.projectId, -1)
+                            if (next != null) {
+                                if (state.inGroup) state.leaveGroups()
+                                state.playing = false
+                                state.frame = state.scene.frameAt(next.startMs)
+                            }
+                        }
+                        .padding(horizontal = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("‹", color = Am.OnDark, fontSize = 13.sp, maxLines = 1)
+                }
+                Box(
+                    Modifier
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Am.Field)
+                        .clickable {
+                            val next = app.absentmotion.mep.MepSession.cycleOwnedPart(state.projectId, +1)
+                            if (next != null) {
+                                if (state.inGroup) state.leaveGroups()
+                                state.playing = false
+                                state.frame = state.scene.frameAt(next.startMs)
+                            }
+                        }
+                        .padding(horizontal = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("›", color = Am.OnDark, fontSize = 13.sp, maxLines = 1)
+                }
+            }
+        }
         if (activePart != null) {
             Box(
                 Modifier

@@ -69,6 +69,7 @@ enum class MepCommentPolicy {
 
 enum class MepRequestType {
     SwitchPart,
+    AddPart,
     ReleasePart,
     SplitPart;
 
@@ -349,6 +350,7 @@ data class MepProject(
     val notes: List<MepReviewNote> = emptyList(),
     val chat: List<MepChatMessage> = emptyList(),
     val requests: List<MepPartRequest> = emptyList(),
+    val maxPartsPerEditor: Int = 2,
     val published: Boolean = true,
     val createdAt: Long,
     val updatedAt: Long,
@@ -356,6 +358,8 @@ data class MepProject(
     fun part(partId: String): MepPartSlot? = parts.firstOrNull { it.id == partId }
 
     fun partForEditor(editorId: String): MepPartSlot? = parts.firstOrNull { it.assigneeId == editorId }
+
+    fun partsForEditor(editorId: String): List<MepPartSlot> = parts.filter { it.assigneeId == editorId }
 
     fun partAt(timeMs: Int): MepPartSlot? =
         parts.firstOrNull { timeMs in it.startMs until it.endMs } ?: parts.lastOrNull { timeMs >= it.startMs } ?: parts.firstOrNull()
@@ -386,6 +390,7 @@ data class MepProject(
         put("notes", JSONArray().apply { notes.forEach { put(it.toJson()) } })
         put("chat", JSONArray().apply { chat.forEach { put(it.toJson()) } })
         if (requests.isNotEmpty()) put("requests", JSONArray().apply { requests.forEach { put(it.toJson()) } })
+        put("maxPartsPerEditor", maxPartsPerEditor)
         put("published", published)
         put("createdAt", createdAt)
         put("updatedAt", updatedAt)
@@ -420,6 +425,7 @@ data class MepProject(
                 notes = notes.sortedByDescending { it.createdAt },
                 chat = chat.sortedBy { it.createdAt },
                 requests = requests.sortedByDescending { it.createdAt },
+                maxPartsPerEditor = o.optInt("maxPartsPerEditor", 2).coerceAtLeast(0),
                 published = o.optBoolean("published", true),
                 createdAt = o.optLong("createdAt", 0L),
                 updatedAt = o.optLong("updatedAt", 0L),

@@ -249,13 +249,23 @@ object MepCloudSync {
         }
         val latest = repo.load(project.repoId) ?: project
 
-        // 1. Download any remote commits missing locally (or whose blobs are missing)
+        // 1. Download remote commits missing locally — EXCEPT dimmed other-user parts (wait for manual "Sinkronkan" tap!)
         val store = repo.blobStore(latest.repoId)
         val remoteHashes = snap.commits.map { it.hash }.toSet()
         for (commit in snap.commits) {
             val localCommit = repo.loadCommit(latest.repoId, commit.hash)
             val needed = (listOf(commit.sceneHash) + commit.blobs.map { it.hash }).distinct()
             val missing = needed.filterNot { store.exists(it) }
+            val dimmedOther = MepSession.isPartDimmed(masterId, commit.partId) && latest.part(commit.partId)?.assigneeId != localId
+            if (dimmedOther) {
+                if (localCommit == null) {
+                    repo.recordRemoteCommit(latest.repoId, commit)
+                }
+                if (missing.isNotEmpty() || localCommit == null) {
+                    MepSession.markPartUnsynced(masterId, commit.partId, commit.hash)
+                }
+                continue
+            }
             if (localCommit == null || missing.isNotEmpty()) {
                 val partLabel = latest.part(commit.partId)?.label ?: commit.partId
                 MepSession.setSyncActivity(masterId, "Sync $partLabel", null)
@@ -267,6 +277,7 @@ object MepCloudSync {
                     if (!alreadyRecorded) {
                         repo.recordRemoteCommit(latest.repoId, commit)
                     }
+                    MepSession.clearPartUnsynced(masterId, commit.partId)
                     MepSession.notifyRemoteCommit(
                         MepRemoteCommitEvent(
                             repoId = latest.repoId,
@@ -408,14 +419,36 @@ object MepCloudSync {
         }
     }
 
-    fun sendPartClaim(repo: MepRepo?, project: MepProject, partId: String, editorId: String, editorName: String) {
-        if (project.roomSecret.isEmpty()) return
+    fun sendPartClaim(
+        repo: MepRepo?,
+        project: MepProject,
+        partId: String,
+        editorId: String,
+        editorName: String,
+        isInitialJoin: Boolean = false,
+        forceByHost: Boolean = false,
+    ) = sendPartsClaim(repo, project, listOf(partId), editorId, editorName, isInitialJoin = isInitialJoin, forceByHost = forceByHost)
+
+    fun sendPartsClaim(
+        repo: MepRepo?,
+        project: MepProject,
+        partIds: List<String>,
+        editorId: String,
+        editorName: String,
+        isInitialJoin: Boolean = false,
+        forceByHost: Boolean = false,
+    ) {
+        if (project.roomSecret.isEmpty() || partIds.isEmpty()) return
         scope.launch {
             runCatching {
+                val arr = org.json.JSONArray().apply { partIds.forEach { put(it) } }
                 val body = JSONObject()
-                    .put("partId", partId)
+                    .put("partId", partIds.first())
+                    .put("partIds", arr)
                     .put("editorId", editorId)
                     .put("editorName", editorName)
+                    .put("isInitialJoin", isInitialJoin)
+                    .put("forceByHost", forceByHost)
                     .toString()
                 val res = httpJson("POST", "${baseUrl()}/v1/rooms/${enc(project.roomCode)}/claim", project.roomSecret, body)
                 if (!res.optBoolean("ok", false) && repo != null) {
@@ -423,6 +456,50 @@ object MepCloudSync {
                     httpJson("POST", "${baseUrl()}/v1/rooms/${enc(project.roomCode)}/claim", project.roomSecret, body)
                 }
             }
+        }
+    }
+
+    /**
+     * Downloads ONLY the latest commit blobs for [partId] on demand (triggered when the user taps
+     * the "Sinkronkan" button on a dimmed other-user part in the timeline).
+     */
+    suspend fun syncPartOnDemand(
+        repo: MepRepo,
+        project: MepProject,
+        partId: String,
+        onProgress: ((Float) -> Unit)? = null,
+    ): Result<MepCommit> = withContext(Dispatchers.IO) {
+        val masterId = project.masterProjectId
+        MepSession.setPartSyncProgress(masterId, partId, 0.02f)
+        try {
+            var latest = repo.load(project.repoId) ?: project
+            var part = latest.part(partId) ?: error("Part tidak ditemukan")
+            var commit = part.headCommit?.let { repo.loadCommit(latest.repoId, it) }
+            if (commit == null) {
+                val snap = lookupRoom(latest.roomCode).getOrNull()
+                if (snap != null) {
+                    repo.mergeRemoteManifest(latest.repoId, snap.manifest)
+                    latest = repo.load(latest.repoId) ?: latest
+                    part = latest.part(partId) ?: part
+                    commit = snap.commits.lastOrNull { it.partId == partId && (part.headCommit == null || it.hash == part.headCommit) }
+                        ?: snap.commits.lastOrNull { it.partId == partId }
+                }
+            }
+            val targetCommit = commit ?: error("Belum ada commit untuk ${part.label}")
+            val ok = downloadCommitBlobs(repo, latest, targetCommit) { pct ->
+                val frac = (pct / 100f).coerceIn(0.05f, 0.98f)
+                MepSession.setPartSyncProgress(masterId, partId, frac)
+                onProgress?.invoke(frac)
+            }
+            if (!ok) error("Gagal mengunduh file media untuk ${part.label}")
+            if (repo.loadCommit(latest.repoId, targetCommit.hash) == null) {
+                repo.recordRemoteCommit(latest.repoId, targetCommit)
+            }
+            Result.success(targetCommit)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            MepSession.clearPartSyncProgress(masterId, partId)
         }
     }
 
@@ -698,13 +775,18 @@ object MepCloudSync {
             "commit" -> {
                 val commit = runCatching { MepCommit.fromJson(payload.getJSONObject("commit")) }.getOrNull() ?: return
                 if (commit.authorId == localId) return
-                if (!inFlightCommits.add(commit.hash)) return
-                val project = repo.load(repoId) ?: run {
-                    inFlightCommits.remove(commit.hash)
+                val project = repo.load(repoId) ?: return
+                val masterId = project.masterProjectId
+                val dimmedOther = MepSession.isPartDimmed(masterId, commit.partId) && project.part(commit.partId)?.assigneeId != localId
+                if (dimmedOther) {
+                    // Do NOT auto-download or auto-apply commits on dimmed other-user parts!
+                    // Record metadata only & display centered "Sinkronkan" pill on that dimmed part in the timeline.
+                    repo.recordRemoteCommit(repoId, commit)
+                    MepSession.markPartUnsynced(masterId, commit.partId, commit.hash)
                     return
                 }
+                if (!inFlightCommits.add(commit.hash)) return
                 scope.launch {
-                    val masterId = project.masterProjectId
                     val partLabel = project.part(commit.partId)?.label ?: commit.partId
                     try {
                         MepSession.setSyncActivity(masterId, "Sync $partLabel", null)
@@ -713,6 +795,7 @@ object MepCloudSync {
                         }
                         if (ok) {
                             repo.recordRemoteCommit(repoId, commit)
+                            MepSession.clearPartUnsynced(masterId, commit.partId)
                             MepSession.notifyRemoteCommit(
                                 MepRemoteCommitEvent(
                                     repoId = repoId,

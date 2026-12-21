@@ -9,6 +9,7 @@ import app.absentmotion.model.fontNames
 import app.absentmotion.model.formatFloats
 import app.absentmotion.model.mapMediaUris
 import app.absentmotion.model.mediaUris
+import app.absentmotion.model.trimmedTo
 import app.absentmotion.model.withCopiedLayerIds
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -103,6 +104,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         customRoomCode: String? = null,
         partLabels: List<String>? = null,
         published: Boolean = true,
+        maxPartsPerEditor: Int = 2,
     ): MepProject {
         findByMasterProject(masterProjectId)?.let { return it }
         val id = localIdentity().let { if (!hostName.isNullOrBlank()) setDisplayName(hostName) else it }
@@ -145,6 +147,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             hostName = id.displayName,
             spec = spec,
             parts = parts,
+            maxPartsPerEditor = maxPartsPerEditor.coerceAtLeast(0),
             published = published,
             createdAt = ts,
             updatedAt = ts,
@@ -468,6 +471,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             notes = mergedNotes,
             chat = mergedChat,
             requests = mergedRequests,
+            maxPartsPerEditor = incoming.maxPartsPerEditor,
             published = incoming.published,
             updatedAt = now(),
         )
@@ -616,26 +620,62 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
     }
 
     @Synchronized
-    fun claimPart(repoId: String, partId: String, editorId: String, editorName: String, forceByHost: Boolean = false): MepProject {
+    fun setMaxPartsPerEditor(repoId: String, maxParts: Int): MepProject {
         val current = requireProject(repoId)
-        val part = current.part(partId) ?: error("Unknown MEP part: $partId")
+        val updated = current.copy(maxPartsPerEditor = maxParts.coerceAtLeast(0), updatedAt = now())
+        saveProject(updated)
+        return updated
+    }
+
+    @Synchronized
+    fun claimPart(
+        repoId: String,
+        partId: String,
+        editorId: String,
+        editorName: String,
+        forceByHost: Boolean = false,
+        isInitialJoin: Boolean = false,
+    ): MepProject = claimParts(repoId, listOf(partId), editorId, editorName, forceByHost = forceByHost, isInitialJoin = isInitialJoin)
+
+    @Synchronized
+    fun claimParts(
+        repoId: String,
+        partIds: List<String>,
+        editorId: String,
+        editorName: String,
+        forceByHost: Boolean = false,
+        isInitialJoin: Boolean = false,
+    ): MepProject {
+        val current = requireProject(repoId)
+        val uniqueIds = partIds.distinct().filter { it.isNotEmpty() }
+        require(uniqueIds.isNotEmpty()) { "Pilih minimal 1 part." }
+        val targets = uniqueIds.map { id -> current.part(id) ?: error("Unknown MEP part: $id") }
         val isHost = forceByHost || editorId == current.hostId
         if (!isHost) {
-            val ownedOther = current.parts.firstOrNull { it.assigneeId == editorId && it.id != partId }
-            if (ownedOther != null) {
-                throw IllegalStateException("Kamu sudah memegang ${ownedOther.label}. Minta izin Host untuk pindah part.")
+            for (part in targets) {
+                if (part.assigneeId != null && part.assigneeId != editorId) {
+                    throw IllegalStateException("${part.label} sudah diambil oleh ${part.assigneeName ?: "editor lain"}.")
+                }
             }
-            if (part.assigneeId != null && part.assigneeId != editorId) {
-                throw IllegalStateException("${part.label} sudah diambil oleh ${part.assigneeName ?: "editor lain"}.")
+            val alreadyOwned = current.partsForEditor(editorId)
+            val alreadyIds = alreadyOwned.map { it.id }.toSet()
+            val newIds = uniqueIds.filterNot { it in alreadyIds }
+            if (!isInitialJoin && alreadyOwned.isNotEmpty() && newIds.isNotEmpty()) {
+                throw IllegalStateException("Kamu sudah memegang ${alreadyOwned.first().label}. Minta izin Host untuk pindah atau tambah part.")
+            }
+            if (current.maxPartsPerEditor > 0 && alreadyOwned.size + newIds.size > current.maxPartsPerEditor) {
+                throw IllegalStateException("Maksimal ${current.maxPartsPerEditor} part per editor di room ini.")
             }
         }
         val ts = now()
+        val cleanName = editorName.trim().ifEmpty { "Editor" }
+        val targetSet = uniqueIds.toSet()
         val updated = current.copy(
             parts = current.parts.map {
-                if (it.id != partId) it
+                if (it.id !in targetSet) it
                 else it.copy(
                     assigneeId = editorId,
-                    assigneeName = editorName.trim().ifEmpty { "Editor" },
+                    assigneeName = cleanName,
                     status = if (it.status == MepPartStatus.Open) MepPartStatus.Claimed else it.status,
                     updatedAt = ts,
                 )
@@ -647,21 +687,93 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
             repoId,
             MepPeerPresence(
                 peerId = editorId,
-                displayName = editorName.trim().ifEmpty { "Editor" },
+                displayName = cleanName,
                 isHost = editorId == current.hostId,
                 activity = MepPeerActivity.Editing,
-                activePartId = partId,
+                activePartId = uniqueIds.first(),
                 lastSeenMs = ts,
             ),
             notifyOnline = false,
         )
+        val labels = targets.joinToString(", ") { it.label }
         MepPresenceHub.pushNotification(
             repoId,
-            "${editorName.trim().ifEmpty { "Editor" }} claimed ${part.label}",
-            "${formatTimeRange(part.startMs, part.endMs)}",
-            partId = partId,
+            "$cleanName mengambil $labels",
+            targets.first().let { formatTimeRange(it.startMs, it.endMs) },
+            partId = uniqueIds.first(),
             now = ts,
         )
+        return updated
+    }
+
+    /**
+     * Host-only direct assignment: assign/add an editor to [partId], optionally moving them from
+     * [moveFromPartId] or swapping with the current owner of [partId], and optionally resetting
+     * committed data on [partId] for a clean drop-out replacement.
+     */
+    @Synchronized
+    fun assignPartByHost(
+        repoId: String,
+        partId: String,
+        editorId: String,
+        editorName: String,
+        moveFromPartId: String? = null,
+        swapWithExisting: Boolean = false,
+        resetPartData: Boolean = false,
+    ): MepProject {
+        val current = requireProject(repoId)
+        val target = current.part(partId) ?: error("Unknown MEP part: $partId")
+        val fromPart = moveFromPartId?.takeIf { it != partId }?.let { current.part(it) }
+        val prevAssigneeId = target.assigneeId
+        val prevAssigneeName = target.assigneeName
+        val cleanName = editorName.trim().ifEmpty { "Editor" }
+        val ts = now()
+        val updated = current.copy(
+            parts = current.parts.map { p ->
+                when (p.id) {
+                    partId -> p.copy(
+                        assigneeId = editorId,
+                        assigneeName = cleanName,
+                        status = if (resetPartData || p.status == MepPartStatus.Open) MepPartStatus.Claimed else p.status,
+                        headCommit = if (resetPartData) null else p.headCommit,
+                        approvedCommit = if (resetPartData) null else p.approvedCommit,
+                        revisionCount = if (resetPartData) 0 else p.revisionCount,
+                        updatedAt = ts,
+                    )
+                    fromPart?.id -> {
+                        if (swapWithExisting && !prevAssigneeId.isNullOrEmpty() && prevAssigneeId != editorId) {
+                            p.copy(
+                                assigneeId = prevAssigneeId,
+                                assigneeName = prevAssigneeName ?: "Editor",
+                                status = if (p.status == MepPartStatus.Open) MepPartStatus.Claimed else p.status,
+                                updatedAt = ts,
+                            )
+                        } else {
+                            p.copy(
+                                assigneeId = null,
+                                assigneeName = null,
+                                status = if (p.headCommit != null) MepPartStatus.Submitted else MepPartStatus.Open,
+                                updatedAt = ts,
+                            )
+                        }
+                    }
+                    else -> p
+                }
+            },
+            updatedAt = ts,
+        )
+        saveProject(updated)
+        val detail = when {
+            fromPart != null && swapWithExisting && prevAssigneeName != null ->
+                "Host menukar ${fromPart.label} ↔ ${target.label} ($cleanName ↔ $prevAssigneeName)"
+            fromPart != null ->
+                "Host memindahkan $cleanName dari ${fromPart.label} ke ${target.label}"
+            resetPartData ->
+                "Host mengganti editor ${target.label} ke $cleanName (reset kosong)"
+            else ->
+                "Host menetapkan $cleanName ke ${target.label}"
+        }
+        MepPresenceHub.pushNotification(repoId, "Part Diatur Host", detail, partId = partId, now = ts)
         return updated
     }
 
@@ -788,6 +900,7 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         val targetLabel = targetPartId?.let { current.part(it)?.label ?: it }
         val desc = when (type) {
             MepRequestType.SwitchPart -> "Minta pindah $fromLabel → ${targetLabel ?: "?"}"
+            MepRequestType.AddPart -> "Minta tambah part ${targetLabel ?: "?"}"
             MepRequestType.ReleasePart -> "Minta lepas $fromLabel"
             MepRequestType.SplitPart -> "Minta bagi $fromLabel (A/B)"
         }
@@ -806,6 +919,12 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
                     val targetId = req.targetPartId
                     if (targetId != null && current.part(targetId) != null) {
                         current = releasePartAssignee(repoId, req.fromPartId)
+                        current = claimPart(repoId, targetId, req.requesterId, req.requesterName, forceByHost = true)
+                    }
+                }
+                MepRequestType.AddPart -> {
+                    val targetId = req.targetPartId
+                    if (targetId != null && current.part(targetId) != null) {
                         current = claimPart(repoId, targetId, req.requesterId, req.requesterName, forceByHost = true)
                     }
                 }
@@ -1677,6 +1796,66 @@ class MepRepo(private val rootDir: File, private val now: () -> Long = System::c
         }
 
         fun formatTimeRange(startMs: Int, endMs: Int): String = "${formatTimeMs(startMs)} – ${formatTimeMs(endMs)}"
+
+        /**
+         * Slices [masterScene] to `[startMs, endMs]` (0-based) for exporting a single MEP part
+         * while preserving synced Master Audio (`inTime` trimmed cleanly via [Layer.trimmedTo]).
+         */
+        fun sliceSceneForExport(
+            masterScene: Scene,
+            startMs: Int,
+            endMs: Int,
+            title: String = masterScene.title,
+        ): Scene {
+            val s = startMs.coerceAtLeast(0)
+            val e = endMs.coerceAtLeast(s + 250)
+            val dur = (e - s).coerceAtLeast(250)
+            val kept = ArrayList<XmlNode>()
+            for (child in masterScene.node.children) {
+                if (child.name == "media" || child.name == "bookmark") continue
+                val layer = masterScene.layers.firstOrNull { it.node === child }
+                if (layer == null) {
+                    kept += child
+                    continue
+                }
+                if (layer.endTime <= s || layer.startTime >= e) continue
+                val clampStart = maxOf(layer.startTime, s)
+                val clampEnd = minOf(layer.endTime, e)
+                val trimmed = if (clampStart != layer.startTime || clampEnd != layer.endTime) {
+                    layer.trimmedTo(clampStart, clampEnd)
+                } else layer
+                val relStart = (trimmed.startTime - s).coerceAtLeast(0)
+                val relEnd = (trimmed.endTime - s).coerceIn(relStart + 1, dur)
+                kept += trimmed.node
+                    .with("startTime", "$relStart")
+                    .with("endTime", "$relEnd")
+            }
+            val attrs = LinkedHashMap(masterScene.node.attrs).apply {
+                put("title", title)
+                put("totalTime", "$dur")
+            }
+            val mediaChildren = masterScene.node.children.filter { it.name == "media" }
+            return Scene(XmlNode(masterScene.node.name, attrs, mediaChildren + kept))
+        }
+
+        /**
+         * Removes committed layers belonging to [part] from [masterScene] (used by Host drop-out reset).
+         */
+        fun clearPartLayers(masterScene: Scene, part: MepPartSlot): Scene {
+            var next = masterScene
+            val targets = masterScene.layers.filter { layer ->
+                if (layer.kind == "audio") false
+                else if (layer.kind == "embedScene" && layer.node[MEP_PART_ATTR] == part.id) true
+                else if (layer.node[MEP_PART_ATTR] == null) {
+                    val mid = (layer.startTime + layer.endTime) / 2
+                    mid in part.startMs until part.endMs
+                } else false
+            }
+            for (l in targets) {
+                next = next.remove(l.id)
+            }
+            return next
+        }
 
         fun defaultResolveUriFile(uri: String): File? = when {
             uri.startsWith("file:") -> runCatching { File(URI(uri)) }.getOrNull()

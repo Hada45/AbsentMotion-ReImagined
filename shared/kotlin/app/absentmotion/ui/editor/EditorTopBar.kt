@@ -199,7 +199,52 @@ fun EditorTopBar(state: EditorState, onExit: () -> Unit, modifier: Modifier = Mo
                 val online = mepPeers.count { it.activity != app.absentmotion.mep.MepPeerActivity.Offline }.coerceAtLeast(1)
                 val unread = mepNotifs.count { it.unread }
                 val activePart = app.absentmotion.mep.MepSession.activePart(state.projectId)
+                val ownedParts = app.absentmotion.mep.MepSession.ownedParts(state.projectId)
                 val partLoopOn = app.absentmotion.mep.MepSession.isLoopingPart(state.projectId)
+                if (ownedParts.size >= 2) {
+                    Box(
+                        Modifier
+                            .padding(end = 2.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Am.Field)
+                            .clickable {
+                                act {
+                                    val next = app.absentmotion.mep.MepSession.cycleOwnedPart(state.projectId, -1)
+                                    if (next != null) {
+                                        if (state.inGroup) state.leaveGroups()
+                                        state.playing = false
+                                        state.frame = state.scene.frameAt(next.startMs)
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .enterFade(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("‹", color = Am.OnDark, fontSize = 12.sp, maxLines = 1)
+                    }
+                    Box(
+                        Modifier
+                            .padding(end = 3.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Am.Field)
+                            .clickable {
+                                act {
+                                    val next = app.absentmotion.mep.MepSession.cycleOwnedPart(state.projectId, +1)
+                                    if (next != null) {
+                                        if (state.inGroup) state.leaveGroups()
+                                        state.playing = false
+                                        state.frame = state.scene.frameAt(next.startMs)
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .enterFade(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("›", color = Am.OnDark, fontSize = 12.sp, maxLines = 1)
+                    }
+                }
                 if (activePart != null) {
                     Box(
                         Modifier

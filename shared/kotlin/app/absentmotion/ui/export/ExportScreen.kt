@@ -317,8 +317,63 @@ internal object SavedTemplates { var revision by androidx.compose.runtime.mutabl
 
 private class Failure(@StringRes val title: Int, val text: UiText, val action: UiText? = null, val proceed: (() -> Unit)? = null, val hint: Boolean = false)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun ExportScreen(scene: Scene, frame: Int, engine: EngineThread, appSettings: app.absentmotion.library.AppSettings, fromProjectList: Boolean, outdated: Outdated? = null, preset: PresetShare? = null, onClose: () -> Unit) {
+internal fun ExportScreen(
+    scene: Scene,
+    frame: Int,
+    engine: EngineThread,
+    appSettings: app.absentmotion.library.AppSettings,
+    fromProjectList: Boolean,
+    outdated: Outdated? = null,
+    preset: PresetShare? = null,
+    projectId: String? = null,
+    onClose: () -> Unit,
+) {
+    val rawScene = scene
+    val mepProject = projectId?.let { app.absentmotion.mep.MepSession.projects[it] }
+    val mepOwnedParts = if (mepProject != null) app.absentmotion.mep.MepSession.ownedParts(mepProject.masterProjectId) else emptyList()
+    val mepActivePart = if (mepProject != null) app.absentmotion.mep.MepSession.activePart(mepProject.masterProjectId) else null
+    val mepExportableParts = remember(mepOwnedParts, mepActivePart) {
+        if (mepOwnedParts.isNotEmpty()) mepOwnedParts else listOfNotNull(mepActivePart)
+    }
+    var exportPartId by remember(projectId) { mutableStateOf<String?>(null) }
+    val selectedExportPart = mepExportableParts.firstOrNull { it.id == exportPartId }
+    val scene = remember(rawScene, selectedExportPart) {
+        if (selectedExportPart != null) {
+            app.absentmotion.mep.MepRepo.sliceSceneForExport(
+                masterScene = rawScene,
+                startMs = selectedExportPart.startMs,
+                endMs = selectedExportPart.endMs,
+                title = "${rawScene.title} - ${selectedExportPart.label}",
+            )
+        } else rawScene
+    }
+    val mepScopePicker: (@Composable () -> Unit)? = if (mepProject != null && mepExportableParts.isNotEmpty() && preset == null) {
+        {
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Am.Card).padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Rentang Ekspor MEP", color = Navy, fontSize = if (DESK) 13.sp else 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (selectedExportPart != null) app.absentmotion.mep.MepRepo.formatTimeRange(selectedExportPart.startMs, selectedExportPart.endMs)
+                        else "Semua Part (${mepProject.parts.size})",
+                        color = NoteGrey,
+                        fontSize = 11.sp,
+                    )
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Chip("Semua Part", selected = selectedExportPart == null) { exportPartId = null }
+                    mepExportableParts.forEach { p ->
+                        val lbl = if (mepExportableParts.size == 1) "Part Saya (${p.label})" else p.label
+                        Chip(lbl, selected = selectedExportPart?.id == p.id) { exportPartId = p.id }
+                    }
+                }
+            }
+        }
+    } else null
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val bundles = remember(appSettings.bundlesFolder) { app.absentmotion.platform.bundleStore(context, appSettings.bundlesFolder) }
@@ -831,6 +886,7 @@ internal fun ExportScreen(scene: Scene, frame: Int, engine: EngineThread, appSet
         phase, heat.level, note, { (phase as? Phase.Running)?.job?.cancel() }, { phase = Phase.Idle }, { (phase as? Phase.Done)?.let { share(context, it) } }, ::start,
         if (framing) closeFrame else onClose, stringResource(if (preset != null) R.string.preset_share else if (framing) R.string.export_kind_frame_as else R.string.export_title),
         preset?.let { { modifier -> PresetStill(scene, engine, modifier) } },
+        mepScopePicker = mepScopePicker,
     ) else Box(
         if (card) Modifier.fillMaxSize().background(Scrim).scrimClose { if (phase !is Phase.Running && !saving) onClose() }.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.ime)).padding(24.dp).wrapContentSize()
             .widthIn(max = if (twoPane) 980.dp else 520.dp).heightIn(max = 760.dp).pointerInput(Unit) { detectTapGestures { } }.enterFade(12.dp).clip(RoundedCornerShape(18.dp)).background(Am.SheetBg)
@@ -858,7 +914,10 @@ internal fun ExportScreen(scene: Scene, frame: Int, engine: EngineThread, appSet
             if (twoPane) Row(Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.weight(0.4f).fillMaxHeight()) {
                     info()
-                    ScrollArea(Modifier.weight(1f), Am.SheetBg, PaddingValues(15.dp), 10.dp) { FileNameField(exportName, kind, options = false) }
+                    ScrollArea(Modifier.weight(1f), Am.SheetBg, PaddingValues(15.dp), 10.dp) {
+                        mepScopePicker?.invoke()
+                        FileNameField(exportName, kind, options = false)
+                    }
                     TemplateToggle(asTemplate, { asTemplate = it }) { templateInfo = true }
                     bar()
                 }
@@ -866,6 +925,7 @@ internal fun ExportScreen(scene: Scene, frame: Int, engine: EngineThread, appSet
                 ScrollArea(Modifier.weight(0.6f).fillMaxHeight(), Am.SheetBg, PaddingValues(15.dp), 10.dp) { kindCards() }
             } else {
                 ScrollArea(Modifier.weight(1f), Am.SheetBg, PaddingValues(15.dp), 10.dp) {
+                    mepScopePicker?.invoke()
                     FileNameField(exportName, kind, options = false)
                     kindCards()
                 }
@@ -1697,6 +1757,7 @@ private fun DeskExport(
     asTemplate: Boolean, onTemplate: (Boolean) -> Unit, onTemplateInfo: () -> Unit, bundleFields: @Composable () -> Unit,
     phase: Phase, heat: ThermalLevel, note: UiText?, onCancel: () -> Unit, onDone: () -> Unit, onShare: () -> Unit,
     onStart: () -> Unit, onClose: () -> Unit, title: String, still: (@Composable (Modifier) -> Unit)? = null,
+    mepScopePicker: (@Composable () -> Unit)? = null,
 ) {
     val single = kinds.size == 1
     val focus = remember { FocusRequester() }
@@ -1752,6 +1813,7 @@ private fun DeskExport(
                     Box(Modifier.weight(1f).fillMaxHeight()) {
                         when (phase) {
                             Phase.Idle -> Column(Modifier.fillMaxSize().imePadding().deskVerticalScroll(color = Navy).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                mepScopePicker?.invoke()
                                 FileNameField(exportName, kind)
                                 Column(verticalArrangement = Arrangement.spacedBy(FieldGap)) {
                                     if (!single) Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

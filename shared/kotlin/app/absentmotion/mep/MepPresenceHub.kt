@@ -43,9 +43,39 @@ object MepSession {
     val loopActivePart = mutableStateMapOf<String, Boolean>()
     val syncActivities = mutableStateMapOf<String, MepSyncActivity>()
     val localEditorIds = mutableStateMapOf<String, String>()
+    /** Dimmed other-user parts that have a newer remote commit waiting for manual "Sinkronkan" tap. */
+    val unsyncedDimmedParts = mutableStateMapOf<String, Map<String, String>>()
+    /** Active on-demand download progress (0f..1f) per partId on the timeline. */
+    val syncingPartProgress = mutableStateMapOf<String, Map<String, Float>>()
     var layerCommentTarget by mutableStateOf<MepLayerCommentTarget?>(null)
     private val _remoteCommits = MutableSharedFlow<MepRemoteCommitEvent>(extraBufferCapacity = 32)
     val remoteCommits: SharedFlow<MepRemoteCommitEvent> = _remoteCommits.asSharedFlow()
+
+    fun markPartUnsynced(masterProjectId: String, partId: String, commitHash: String) {
+        val next = unsyncedDimmedParts[masterProjectId].orEmpty().toMutableMap()
+        next[partId] = commitHash
+        unsyncedDimmedParts[masterProjectId] = next
+    }
+
+    fun clearPartUnsynced(masterProjectId: String, partId: String) {
+        val cur = unsyncedDimmedParts[masterProjectId] ?: return
+        if (partId !in cur) return
+        val next = cur.toMutableMap().apply { remove(partId) }
+        if (next.isEmpty()) unsyncedDimmedParts.remove(masterProjectId) else unsyncedDimmedParts[masterProjectId] = next
+    }
+
+    fun setPartSyncProgress(masterProjectId: String, partId: String, progress: Float) {
+        val next = syncingPartProgress[masterProjectId].orEmpty().toMutableMap()
+        next[partId] = progress.coerceIn(0f, 1f)
+        syncingPartProgress[masterProjectId] = next
+    }
+
+    fun clearPartSyncProgress(masterProjectId: String, partId: String) {
+        val cur = syncingPartProgress[masterProjectId] ?: return
+        if (partId !in cur) return
+        val next = cur.toMutableMap().apply { remove(partId) }
+        if (next.isEmpty()) syncingPartProgress.remove(masterProjectId) else syncingPartProgress[masterProjectId] = next
+    }
 
     fun notifyRemoteCommit(event: MepRemoteCommitEvent) {
         _remoteCommits.tryEmit(event)
@@ -65,13 +95,14 @@ object MepSession {
             localEditorIds[project.masterProjectId] = localEditorId
         }
         val editorId = localEditorId ?: localEditorIds[project.masterProjectId]
-        // Guests are automatically locked to their assigned part (no free focus switching!)
+        // Guests stay locked to their assigned part(s) (if they own 2+, keep their active selection if still owned).
         if (!editorId.isNullOrEmpty() && editorId != project.hostId) {
-            val owned = project.partForEditor(editorId)
-            if (owned != null) {
-                focusedPartIds[project.masterProjectId] = owned.id
-            } else {
-                focusedPartIds.remove(project.masterProjectId)
+            val owned = project.partsForEditor(editorId)
+            val currentFocus = focusedPartIds[project.masterProjectId]
+            when {
+                owned.isEmpty() -> focusedPartIds.remove(project.masterProjectId)
+                currentFocus != null && owned.any { it.id == currentFocus } -> Unit
+                else -> focusedPartIds[project.masterProjectId] = owned.first().id
             }
         }
     }
@@ -84,25 +115,55 @@ object MepSession {
 
     fun isGuest(masterProjectId: String): Boolean = !isHost(masterProjectId)
 
+    fun ownedParts(masterProjectId: String): List<MepPartSlot> {
+        val project = projects[masterProjectId] ?: return emptyList()
+        val editorId = localEditorIds[masterProjectId] ?: return emptyList()
+        return project.partsForEditor(editorId)
+    }
+
+    fun isPartDimmed(masterProjectId: String, partId: String): Boolean {
+        val project = projects[masterProjectId] ?: return false
+        val editorId = localEditorIds[masterProjectId]
+        val isHostLocal = editorId.isNullOrEmpty() || editorId == project.hostId
+        if (!isHostLocal) {
+            // Guests see all of their own assigned parts bright, and every other editor's part dimmed.
+            return project.part(partId)?.assigneeId != editorId
+        }
+        val focused = focusedPartIds[masterProjectId] ?: return false
+        return focused != partId
+    }
+
+    fun cycleOwnedPart(masterProjectId: String, delta: Int): MepPartSlot? {
+        val owned = ownedParts(masterProjectId)
+        if (owned.size < 2) return owned.firstOrNull()
+        val curId = focusedPartIds[masterProjectId]
+        val curIdx = owned.indexOfFirst { it.id == curId }.takeIf { it >= 0 } ?: 0
+        val nextIdx = ((curIdx + delta) % owned.size + owned.size) % owned.size
+        val next = owned[nextIdx]
+        focusedPartIds[masterProjectId] = next.id
+        return next
+    }
+
     /**
      * Protects Master Audio tracks and other editors' synced embedScene parts from accidental
-     * deletion or movement by Guests.
+     * deletion or movement by Guests. Allows editing across all parts assigned to the Guest.
      */
     fun isLayerProtectedForGuest(masterProjectId: String, layer: Layer): Boolean {
         val project = projects[masterProjectId] ?: return false
         if (!isGuest(masterProjectId)) return false
         if (layer.kind == "audio") return true
+        val owned = ownedParts(masterProjectId)
+        val ownedIds = owned.map { it.id }.toSet()
         val partAttr = layer.node[MEP_PART_ATTR]
         if (layer.kind == "embedScene" && partAttr != null) {
-            val myPartId = focusedPartIds[masterProjectId]
-            if (myPartId == null || partAttr != myPartId) return true
+            if (partAttr !in ownedIds) return true
         }
-        val active = activePart(masterProjectId)
-        if (active != null) {
+        if (owned.isNotEmpty()) {
             val tol = 500
-            if (layer.endTime <= active.startMs - tol || layer.startTime >= active.endMs + tol) {
-                return true
+            val insideAnyOwned = owned.any { p ->
+                layer.endTime > p.startMs - tol && layer.startTime < p.endMs + tol
             }
+            if (!insideAnyOwned) return true
         }
         return false
     }
@@ -127,10 +188,13 @@ object MepSession {
         val project = projects[masterProjectId]
         val editorId = localEditorIds[masterProjectId]
         if (project != null && !editorId.isNullOrEmpty() && editorId != project.hostId) {
-            // Guests stay locked to their assigned part
-            val owned = project.partForEditor(editorId)
-            if (owned != null) {
-                focusedPartIds[masterProjectId] = owned.id
+            // Guests can switch focus ONLY among their own assigned parts (never All Parts or someone else's part)
+            val owned = project.partsForEditor(editorId)
+            val target = owned.firstOrNull { it.id == partId } ?: owned.firstOrNull()
+            if (target != null) {
+                focusedPartIds[masterProjectId] = target.id
+            } else {
+                focusedPartIds.remove(masterProjectId)
             }
             return
         }
@@ -156,6 +220,8 @@ object MepSession {
         projects.remove(masterProjectId)
         focusedPartIds.remove(masterProjectId)
         loopActivePart.remove(masterProjectId)
+        unsyncedDimmedParts.remove(masterProjectId)
+        syncingPartProgress.remove(masterProjectId)
     }
 }
 

@@ -408,28 +408,42 @@ export class MepRoom extends DurableObject {
       return json({ ok: true, manifest: cur });
     }
 
-    // Part claim: POST /v1/rooms/:code/claim
+    // Part claim (single or multi-part on initial join): POST /v1/rooms/:code/claim
     if (rest.length === 1 && rest[0] === "claim" && request.method === "POST") {
       const body = await request.json().catch(() => null);
-      if (!body || !body.partId || !body.editorId) return json({ ok: false, error: "Invalid claim" }, 400);
+      const rawIds = Array.isArray(body?.partIds)
+        ? body.partIds.map((x) => String(x || "")).filter(Boolean)
+        : body?.partId
+          ? [String(body.partId)]
+          : [];
+      const partIds = Array.from(new Set(rawIds));
+      if (!body || partIds.length === 0 || !body.editorId) return json({ ok: false, error: "Invalid claim" }, 400);
       const cur = JSON.parse(auth.meta.manifest_json);
-      const isHost = body.editorId === cur.hostId;
-      const target = (cur.parts || []).find((p) => p.id === body.partId);
-      if (!target) return json({ ok: false, error: "Part not found" }, 404);
+      const isHost = body.editorId === cur.hostId || !!body.forceByHost;
+      const isInitialJoin = !!body.isInitialJoin;
+      const maxParts = Number.isFinite(Number(cur.maxPartsPerEditor)) ? Number(cur.maxPartsPerEditor) : 2;
+      const targets = partIds.map((id) => (cur.parts || []).find((p) => p.id === id)).filter(Boolean);
+      if (targets.length !== partIds.length) return json({ ok: false, error: "Part not found" }, 404);
       if (!isHost) {
-        const ownedOther = (cur.parts || []).find(
-          (p) => p.assigneeId === body.editorId && p.id !== body.partId
-        );
-        if (ownedOther) {
-          return json({ ok: false, error: "Already assigned to " + ownedOther.label + ". Request a switch from Host." }, 403);
+        for (const t of targets) {
+          if (t.assigneeId && t.assigneeId !== body.editorId) {
+            return json({ ok: false, error: t.label + " is already claimed by " + (t.assigneeName || "another editor") }, 409);
+          }
         }
-        if (target.assigneeId && target.assigneeId !== body.editorId) {
-          return json({ ok: false, error: target.label + " is already claimed by " + (target.assigneeName || "another editor") }, 409);
+        const alreadyOwned = (cur.parts || []).filter((p) => p.assigneeId === body.editorId);
+        const alreadyIds = new Set(alreadyOwned.map((p) => p.id));
+        const newIds = partIds.filter((id) => !alreadyIds.has(id));
+        if (!isInitialJoin && alreadyOwned.length > 0 && newIds.length > 0) {
+          return json({ ok: false, error: "Already assigned to " + alreadyOwned[0].label + ". Request a switch or extra part from Host." }, 403);
+        }
+        if (maxParts > 0 && alreadyOwned.length + newIds.length > maxParts) {
+          return json({ ok: false, error: "Maksimal " + maxParts + " part per editor di room ini." }, 403);
         }
       }
       const now = Date.now();
+      const targetSet = new Set(partIds);
       cur.parts = (cur.parts || []).map((p) => {
-        if (p.id !== body.partId) return p;
+        if (!targetSet.has(p.id)) return p;
         return {
           ...p,
           assigneeId: body.editorId,
@@ -444,13 +458,17 @@ export class MepRoom extends DurableObject {
         JSON.stringify(cur),
         now
       );
-      this._broadcast({
-        type: "part_claim",
-        partId: body.partId,
-        editorId: body.editorId,
-        editorName: body.editorName || "Editor",
-      });
-      return json({ ok: true });
+      if (partIds.length === 1) {
+        this._broadcast({
+          type: "part_claim",
+          partId: partIds[0],
+          editorId: body.editorId,
+          editorName: body.editorName || "Editor",
+        });
+      } else {
+        this._broadcast({ type: "manifest_update", manifest: cur });
+      }
+      return json({ ok: true, manifest: cur });
     }
 
     // Blobs: /v1/rooms/:code/blobs/:sha256[/chunks/:idx | /complete]
@@ -675,7 +693,7 @@ export default {
       return json({
         ok: true,
         service: "absentmotion-mep",
-        version: 1,
+        version: 3,
         storageMode: env.MEP_BLOBS ? "r2" : "sqlite",
       });
     }
