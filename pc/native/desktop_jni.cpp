@@ -746,7 +746,7 @@ JNIEXPORT jboolean JNICALL JNI(setModel)(JNIEnv* e, jobject, jstring uri, jfloat
     };
     auto ints = [&](jintArray a) {
         std::vector<int> v(a ? (size_t)e->GetArrayLength(a) : 0);
-        if (a) e->GetIntArrayRegion(a, 0, (jsize)v.size(), v.data());
+        if (a) e->GetIntArrayRegion(a, 0, (jsize)v.size(), reinterpret_cast<jint*>(v.data()));
         return v;
     };
     auto model = std::make_shared<am::Model>();

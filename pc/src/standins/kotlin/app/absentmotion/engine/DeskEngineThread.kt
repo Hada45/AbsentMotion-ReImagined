@@ -473,6 +473,18 @@ class EngineThread(private val background: Int, private val context: Context? = 
         native.setModel(uri, mesh).also { if (mesh != null) { native.forgetHeld(); pictureRevision.update { it + 1 } }; requestRender() }
     }
 
+    suspend fun setAudioPcm(uri: String, sampleRate: Int, mono: FloatArray?): Boolean = withContext(dispatcher) {
+        if (closed) return@withContext false
+        val native = engine()
+        native.setAudioPcm(uri, sampleRate, mono).also {
+            if (mono != null) {
+                native.forgetHeld()
+                pictureRevision.update { it + 1 }
+            }
+            requestRender()
+        }
+    }
+
     suspend fun setPicture(uri: String, buffer: HardwareBuffer, layerId: Long = 0, opaque: Boolean = true): Boolean = false
 
     fun setView(view: PreviewView): Long {

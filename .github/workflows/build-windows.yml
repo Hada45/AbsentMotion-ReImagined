@@ -70,8 +70,9 @@ jobs:
           "C:\jbr21\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "C:\jbr21\bin\java.exe" -version
 
-      - name: Cache Rust cargo and mep_p2p target
-        uses: actions/cache@v4
+      - name: Restore Rust cargo and mep_p2p cache
+        id: cache-rust
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -90,9 +91,19 @@ jobs:
           Copy-Item native\mep_p2p\target\release\mep_p2p.dll pc\build\native\mep_p2p.dll -Force
           Get-Item pc\build\native\mep_p2p.dll | Select-Object Name, Length
 
-      - name: Cache Skia Windows build
+      - name: Save Rust cache
+        if: steps.cache-rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/mep_p2p/target
+          key: win-rust-mep-p2p-${{ hashFiles('native/mep_p2p/Cargo.lock') }}
+
+      - name: Restore Skia Windows cache
         id: cache-skia
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             C:\skia\include
@@ -158,9 +169,24 @@ jobs:
           Get-ChildItem out\win-ft-x64\*.lib | Select-Object Name, Length
           Pop-Location
 
-      - name: Cache FFamp Windows deps
+      - name: Save Skia Windows cache
+        if: steps.cache-skia.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\skia\include
+            C:\skia\modules
+            C:\skia\src
+            C:\skia\third_party\externals\expat\expat\lib
+            C:\skia\third_party\externals\icu\source\common
+            C:\skia\third_party\externals\vulkan-headers\include
+            C:\skia\out\win-ft-x64
+            C:\skia\out\win-x64
+          key: win-skia-${{ env.SKIA_COMMIT }}-${{ hashFiles('windows/skia-args.gn', 'tools/skia-patches/*.patch') }}
+
+      - name: Restore FFamp Windows deps cache
         id: cache-ffamp
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: C:\ffamp-deps
           key: win-ffamp-deps-${{ hashFiles('third_party/FFamp/third_party/build_windows.sh') }}
@@ -181,6 +207,13 @@ jobs:
           & $bash -c "third_party/FFamp/third_party/build_windows.sh C:/ffamp-deps C:/ffamp-work"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item C:\ffamp-work -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Save FFamp Windows deps cache
+        if: steps.cache-ffamp.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\ffamp-deps
+          key: win-ffamp-deps-${{ hashFiles('third_party/FFamp/third_party/build_windows.sh') }}
 
       - name: Ensure Android API jar is available for desktop compilation
         shell: pwsh
